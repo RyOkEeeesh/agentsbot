@@ -97,11 +97,30 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 	}
 }
 
+// Verdict はレビューの判定（手順 4 でエージェントが返す）。
+type Verdict string
+
+const (
+	VerdictApprove        Verdict = "approve"
+	VerdictComment        Verdict = "comment"
+	VerdictRequestChanges Verdict = "request_changes"
+)
+
+// EventFor は判定を投稿の種類に変える。
+// COMMENT だと Forgejo でレビュー依頼が完了扱いにならないので、request_changes 以外は承認にする
+// （軽い指摘は行コメントとして付けたまま承認する）。
+func EventFor(v Verdict) forge.ReviewEvent {
+	if v == VerdictRequestChanges {
+		return forge.EventRequestChanges
+	}
+	return forge.EventApprove
+}
+
 // fixedReview は最小版の固定文レビュー。最初の追加行に、行番号の位置確認用のコメントを 1 件付ける。
 func fixedReview(pr forge.PullRequest, files []prep.File, diffBytes int) forge.Review {
 	body := fmt.Sprintf("reviewbot（最小版）: diff を取得しました。\n\n- head: `%s`\n- ファイル数: %d\n- diff のサイズ: %d バイト",
 		pr.HeadSHA, len(files), diffBytes)
-	r := forge.Review{CommitID: pr.HeadSHA, Event: forge.EventComment, Body: body}
+	r := forge.Review{CommitID: pr.HeadSHA, Event: EventFor(VerdictComment), Body: body}
 	if path, line, ok := prep.FirstAddedLine(files); ok {
 		r.Comments = append(r.Comments, forge.ReviewComment{
 			Path: path,

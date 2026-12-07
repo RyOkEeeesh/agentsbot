@@ -48,7 +48,7 @@ func TestPostsFixedReviewOnceperHead(t *testing.T) {
 		t.Fatalf("posted %d reviews", len(ff.posted))
 	}
 	r := ff.posted[0]
-	if r.CommitID != "h1" || r.Event != forge.EventComment {
+	if r.CommitID != "h1" || r.Event != forge.EventApprove {
 		t.Errorf("review = %+v", r)
 	}
 	if len(r.Comments) != 1 || r.Comments[0].Path != "a.go" || r.Comments[0].Line != 2 {
@@ -85,5 +85,19 @@ func TestSkipsDraft(t *testing.T) {
 	New(ff, quiet()).Handle(context.Background(), webhook.Event{Ref: ref})
 	if len(ff.posted) != 0 {
 		t.Error("should not post on draft")
+	}
+}
+
+func TestEventFor(t *testing.T) {
+	cases := map[Verdict]forge.ReviewEvent{
+		VerdictApprove:        forge.EventApprove,
+		VerdictComment:        forge.EventApprove,
+		VerdictRequestChanges: forge.EventRequestChanges,
+		"unknown":             forge.EventApprove,
+	}
+	for v, want := range cases {
+		if got := EventFor(v); got != want {
+			t.Errorf("EventFor(%q) = %q, want %q", v, got, want)
+		}
 	}
 }
