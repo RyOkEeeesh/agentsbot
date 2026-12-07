@@ -33,16 +33,21 @@ type PullRequest struct {
 	Draft   bool
 }
 
-// ReviewEvent はレビューの種類。bot は承認しない方針なので APPROVE は定義しない。
+// ReviewEvent はレビューの種類。
+//
+// Forgejo では APPROVED か REQUEST_CHANGES で投稿したときだけレビュー依頼が完了扱いになる。
+// COMMENT だと依頼が残り、再依頼の webhook も飛ばなくなるので、pipeline は COMMENT を使わない。
+// bot の承認はブランチ保護の「承認を制限する」で reviewer を外し、マージ条件に数えさせない。
 type ReviewEvent string
 
 const (
-	EventComment        ReviewEvent = "COMMENT"
+	EventApprove        ReviewEvent = "APPROVED"
 	EventRequestChanges ReviewEvent = "REQUEST_CHANGES"
+	EventComment        ReviewEvent = "COMMENT"
 )
 
 func (e ReviewEvent) Valid() bool {
-	return e == EventComment || e == EventRequestChanges
+	return e == EventApprove || e == EventRequestChanges || e == EventComment
 }
 
 // ReviewComment は行コメント。Line は新ファイル側の行番号。

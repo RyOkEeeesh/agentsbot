@@ -74,10 +74,10 @@ func TestForgejoPostReview(t *testing.T) {
 	}
 }
 
-func TestForgejoPostReviewRejectsApprove(t *testing.T) {
+func TestForgejoPostReviewRejectsUnknownEvent(t *testing.T) {
 	c := NewForgejo("http://invalid.example", "tkn", nil)
-	err := c.PostReview(context.Background(), PRRef{}, Review{CommitID: "abc", Event: "APPROVED"})
+	err := c.PostReview(context.Background(), PRRef{}, Review{CommitID: "abc", Event: "PENDING"})
 	if err == nil {
-		t.Fatal("expected error for APPROVED")
+		t.Fatal("expected error for PENDING")
 	}
 }
