@@ -19,7 +19,7 @@ type fakeForge struct {
 	calls  int
 	draft  bool
 	diff   string            // 空なら defaultDiff
-	ignore map[string]string // base の commit ごとの .reviewbotignore
+	files  map[string]string // "commit:path" → 中身（GetFile 用）
 	posted []forge.Review
 }
 
@@ -28,7 +28,7 @@ const defaultDiff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,
 func (f *fakeForge) GetPullRequest(_ context.Context, ref forge.PRRef) (forge.PullRequest, error) {
 	i := min(f.calls, len(f.heads)-1)
 	f.calls++
-	return forge.PullRequest{Ref: ref, HeadSHA: f.heads[i], BaseSHA: "base", State: "open", Draft: f.draft}, nil
+	return forge.PullRequest{Ref: ref, HeadSHA: f.heads[i], BaseSHA: "base", MergeBase: "mb", State: "open", Draft: f.draft}, nil
 }
 
 func (f *fakeForge) GetDiff(context.Context, forge.PRRef) (string, error) {
@@ -39,7 +39,7 @@ func (f *fakeForge) GetDiff(context.Context, forge.PRRef) (string, error) {
 }
 
 func (f *fakeForge) GetFile(_ context.Context, _ forge.PRRef, commit, path string) ([]byte, error) {
-	if c, ok := f.ignore[commit]; ok && path == prep.IgnoreFile {
+	if c, ok := f.files[commit+":"+path]; ok {
 		return []byte(c), nil
 	}
 	return nil, forge.ErrNotFound
@@ -162,9 +162,9 @@ func TestIgnoreFileFromBase(t *testing.T) {
 	gen := "diff --git a/gen/x.go b/gen/x.go\n--- a/gen/x.go\n+++ b/gen/x.go\n@@ -1 +1 @@\n-a\n+b\n"
 	goSum := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1 +1 @@\n-x v1\n+x v2\n"
 	ff := &fakeForge{
-		heads:  []string{"h1"},
-		diff:   gen + goSum + defaultDiff,
-		ignore: map[string]string{"base": "# 生成物\ngen/\n\n!go.sum\n"},
+		heads: []string{"h1"},
+		diff:  gen + goSum + defaultDiff,
+		files: map[string]string{"base:.reviewbotignore": "# 生成物\ngen/\n\n!go.sum\n"},
 	}
 	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 
@@ -175,5 +175,41 @@ func TestIgnoreFileFromBase(t *testing.T) {
 	if !strings.Contains(body, "- `gen/x.go`: 除外パターン `gen/`") || strings.Contains(body, "`go.sum`") ||
 		!strings.Contains(body, "レビュー対象: 2 ファイル") {
 		t.Errorf("body = %s", body)
+	}
+}
+
+func TestLockFileIsSummarized(t *testing.T) {
+	goSum := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1 +1 @@\n-x v1 h1:a\n+x v2 h1:b\n"
+	ff := &fakeForge{
+		heads: []string{"h1"},
+		diff:  goSum + defaultDiff,
+		files: map[string]string{
+			"mb:go.sum":   "x v1 h1:a\n", // 比べる起点は base の先端ではなく分岐点
+			"base:go.sum": "x v0 h1:z\n",
+			"h1:go.sum":   "x v2 h1:b\n",
+		},
+	}
+	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+
+	if len(ff.posted) != 1 {
+		t.Fatalf("posted %d reviews", len(ff.posted))
+	}
+	body := ff.posted[0].Body
+	if !strings.Contains(body, "=== go.sum (依存の変更: 追加 0・更新 1・削除 0) ===\n更新:\n- x v1 → v2\n") {
+		t.Errorf("body = %s", body)
+	}
+}
+
+func TestLockFileSummaryFailureDoesNotStopReview(t *testing.T) {
+	goSum := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1 +1 @@\n-x v1 h1:a\n+x v2 h1:b\n"
+	ff := &fakeForge{
+		heads: []string{"h1"},
+		diff:  goSum + defaultDiff,
+		files: map[string]string{"h1:go.sum": "broken\n"},
+	}
+	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+
+	if len(ff.posted) != 1 || !strings.Contains(ff.posted[0].Body, "go.sum (依存の変更を要約できませんでした)") {
+		t.Errorf("posted = %+v", ff.posted)
 	}
 }

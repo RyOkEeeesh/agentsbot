@@ -81,6 +81,7 @@ type Prepared struct {
 	Files   []File    // 本文に載せたファイル
 	Skipped []Skipped // 載せなかったファイル（diff での順）
 	Text    string    // 行番号付きの本文
+	Deps    string    // lock ファイルの依存の変更一覧（pipeline が AddDeps で足す）
 }
 
 // Prepare は除外パターンとサイズ上限を当て、本文を組み立てる。

@@ -84,6 +84,7 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 			return err
 		}
 		prepared := prep.Prepare(files, opts)
+		prepared.Deps = p.depsSummary(ctx, ref, pr, files, prepared.Skipped, log)
 		log.Debug("diff prepared", "files", len(prepared.Files), "skipped", len(prepared.Skipped), "bytes", len(prepared.Text))
 
 		review := fixedReview(pr, prepared, len(diff))
@@ -131,6 +132,62 @@ func (p *Pipeline) prepOptions(ctx context.Context, ref forge.PRRef, baseSHA str
 	return opts, nil
 }
 
+// depsSummary は除外した lock ファイルについて、依存の変更一覧を作る。
+// lock ファイルの差分は大きく読みにくいので、分岐点と head の中身を比べて要約する。
+// 要約できなくてもレビューは続ける（一覧に書いて知らせる）。
+func (p *Pipeline) depsSummary(ctx context.Context, ref forge.PRRef, pr forge.PullRequest, files []prep.File, skipped []prep.Skipped, log *slog.Logger) string {
+	excluded := map[string]bool{}
+	for _, s := range skipped {
+		if s.Reason == prep.SkipExcluded {
+			excluded[s.Path] = true
+		}
+	}
+	base := pr.MergeBase
+	if base == "" {
+		base = pr.BaseSHA
+	}
+	var b strings.Builder
+	for _, f := range files {
+		if !excluded[f.Path()] || !prep.LockSupported(f.Path()) {
+			continue
+		}
+		out, err := p.lockDiff(ctx, ref, f, base, pr.HeadSHA)
+		if err != nil {
+			if ctx.Err() != nil {
+				return b.String()
+			}
+			log.Warn("summarize lock file", "path", f.Path(), "err", err)
+			fmt.Fprintf(&b, "=== %s (依存の変更を要約できませんでした) ===\n\n", f.Path())
+			continue
+		}
+		b.WriteString(out)
+	}
+	return b.String()
+}
+
+func (p *Pipeline) lockDiff(ctx context.Context, ref forge.PRRef, f prep.File, baseSHA, headSHA string) (string, error) {
+	load := func(commit, path string) (prep.Lockfile, error) {
+		var data []byte
+		if path != "" {
+			var err error
+			data, err = p.Forge.GetFile(ctx, ref, commit, path)
+			if err != nil && !errors.Is(err, forge.ErrNotFound) {
+				return prep.Lockfile{}, err
+			}
+		}
+		return prep.ParseLock(f.Path(), data)
+	}
+	before, err := load(baseSHA, f.OldPath)
+	if err != nil {
+		return "", err
+	}
+	after, err := load(headSHA, f.NewPath)
+	if err != nil {
+		return "", err
+	}
+	return prep.RenderDeps(f.Path(), prep.DiffLock(before, after), prep.DefaultMaxDepLines), nil
+}
+
 // Verdict はレビューの判定（手順 4 でエージェントが返す）。
 type Verdict string
 
@@ -161,6 +218,9 @@ func fixedReview(pr forge.PullRequest, prepared prep.Prepared, diffBytes int) fo
 		for _, s := range prepared.Skipped {
 			fmt.Fprintf(&b, "- `%s`: %s\n", s.Path, skipLabel(s))
 		}
+	}
+	if prepared.Deps != "" {
+		fmt.Fprintf(&b, "\n依存の変更（lock ファイルの要約）:\n\n```\n%s```\n", prepared.Deps)
 	}
 	r := forge.Review{CommitID: pr.HeadSHA, Event: EventFor(VerdictComment), Body: b.String()}
 	if path, line, ok := prep.FirstAddedLine(prepared.Files); ok {
