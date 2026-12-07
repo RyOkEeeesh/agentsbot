@@ -26,22 +26,91 @@ internal/pipeline/  1 件の依頼の処理（途中で head が動いたらや�
 
 ## 設定（環境変数）
 
-| 変数                       | 既定値                     | 説明                                                                          |
-| -------------------------- | -------------------------- | ----------------------------------------------------------------------------- |
-| `REVIEWBOT_FORGEJO_TOKEN`  | （必須）                   | `reviewer` ユーザーのトークン。scope は `read:repository`・`write:repository` |
-| `REVIEWBOT_WEBHOOK_SECRET` | （必須）                   | webhook の secret（16 文字以上）                                              |
-| `REVIEWBOT_LISTEN`         | `:8080`                    | 待ち受けアドレス                                                              |
-| `REVIEWBOT_FORGEJO_URL`    | `https://forgejo.kaji.fyi` | Forgejo の URL                                                                |
-| `REVIEWBOT_REVIEWER`       | `reviewer`                 | 反応するレビュアーのログイン名                                                |
-| `REVIEWBOT_LOG_LEVEL`      | `info`                     | `debug` にすると無視した webhook も記録する                                   |
+| 変数                       | 既定値                     | 説明                                                    |
+| -------------------------- | -------------------------- | ------------------------------------------------------- |
+| `REVIEWBOT_FORGEJO_TOKEN`  | （必須）                   | `reviewer` ユーザーのトークン（権限は下の「トークン」） |
+| `REVIEWBOT_WEBHOOK_SECRET` | （必須）                   | webhook の secret（16 文字以上）                        |
+| `REVIEWBOT_LISTEN`         | `:8080`                    | 待ち受けアドレス                                        |
+| `REVIEWBOT_FORGEJO_URL`    | `https://forgejo.kaji.fyi` | Forgejo の URL                                          |
+| `REVIEWBOT_REVIEWER`       | `reviewer`                 | 反応するレビュアーのログイン名                          |
+| `REVIEWBOT_LOG_LEVEL`      | `info`                     | `debug` にすると無視した webhook も記録する             |
+
+## 配置
+
+```
+Forgejo ─webhook─▶ Caddy (192.168.0.201, reviewbot.kaji.fyi) ─▶ reviewbot (192.168.0.203:8080)
+```
+
+bot の 8080 番は、ファイアウォールで Caddy（192.168.0.201）からの通信だけ通す。
+
+### 起動
+
+設定は `.env`（git 管理外）に書き、読み込んでから起動する。
+
+```sh
+go build -o reviewbot ./cmd/reviewbot
+set -a && . ./.env && set +a && ./reviewbot
+```
+
+`.env` の例:
+
+```sh
+REVIEWBOT_FORGEJO_TOKEN=...    # reviewer のトークン
+REVIEWBOT_WEBHOOK_SECRET=...   # openssl rand -hex 24 などで作る
+```
+
+### Caddy
+
+`reviewbot.kaji.fyi` を bot に転送する。外に出すのは `/webhook/` だけにする。
+
+```caddy
+@reviewbot host reviewbot.kaji.fyi
+handle @reviewbot {
+    handle /webhook/* {
+        reverse_proxy 192.168.0.203:8080
+    }
+    respond 404
+}
+```
+
+設定を変えたら `caddy reload`（または `systemctl reload caddy`）で反映する。再起動は不要。
 
 ## Forgejo 側の設定
 
-kaji-dev 組織の設定 → Webhooks → Forgejo で追加する。
+### webhook の送り先の許可（`app.ini`）
 
-- Target URL: `http://<reviewbot のホスト>:8080/webhook/forgejo`
+Forgejo は既定で外部の IP にしか webhook を送らない（`ALLOWED_HOST_LIST = external`）。
+`reviewbot.kaji.fyi` はプライベート IP（Caddy の 192.168.0.201）に解決されるので、`app.ini` で許可する。
+
+```ini
+[webhook]
+ALLOWED_HOST_LIST = external,192.168.0.201
+```
+
+変更したら Forgejo を再起動する。反映されたかはサイト管理 → 設定（`/admin/config`）の Webhook の項目で確かめられる。
+
+### 組織の webhook
+
+kaji-dev 組織の設定 → Webhooks → Forgejo で追加する（組織のオーナーのみ）。
+
+- Target URL: `https://reviewbot.kaji.fyi/webhook/forgejo`
 - Secret: `REVIEWBOT_WEBHOOK_SECRET` と同じ値
 - Trigger: カスタムイベント → 「Pull Request Review Request」だけ有効にする
+
+### トークン
+
+| アカウント | 用途                         | 権限                                                                                         |
+| ---------- | ---------------------------- | -------------------------------------------------------------------------------------------- |
+| `reviewer` | bot が PR を読みレビューする | リポジトリと組織へのアクセス: すべて／repository: 読み取りと書き込み／それ以外: アクセスなし |
+
+## 動作確認
+
+```sh
+curl https://reviewbot.kaji.fyi/webhook/forgejo -X POST -d '{}'   # 署名がないので 401 が返れば bot まで届いている
+```
+
+PR のレビュアーに `reviewer` を指定すると、固定文のレビューと位置確認用の行コメントが 1 件付く。
+`REVIEWBOT_LOG_LEVEL=debug` にすると、無視した webhook の理由もログに出る。
 
 ## 開発
 
