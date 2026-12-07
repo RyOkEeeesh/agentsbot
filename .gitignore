@@ -1,0 +1,3 @@
+/reviewbot
+*.db
+.env

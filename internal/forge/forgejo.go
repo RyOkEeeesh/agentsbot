@@ -1,0 +1,164 @@
+package forge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+// MaxDiffBytes を超える diff は読み込まない（メモリを守るための上限。レビュー対象の上限は prep 側で決める）。
+const MaxDiffBytes = 20 << 20
+
+// ErrDiffTooLarge は diff が MaxDiffBytes を超えたときに返す。
+var ErrDiffTooLarge = errors.New("diff too large")
+
+// Forgejo は Forgejo の REST API (v1) のクライアント。
+type Forgejo struct {
+	baseURL string // 例: https://forgejo.kaji.fyi
+	token   string
+	http    *http.Client
+}
+
+func NewForgejo(baseURL, token string, httpClient *http.Client) *Forgejo {
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	return &Forgejo{baseURL: strings.TrimRight(baseURL, "/"), token: token, http: httpClient}
+}
+
+var _ Client = (*Forgejo)(nil)
+
+func (f *Forgejo) repoPath(ref PRRef) string {
+	return fmt.Sprintf("/api/v1/repos/%s/%s/pulls/%d", url.PathEscape(ref.Owner), url.PathEscape(ref.Repo), ref.Number)
+}
+
+func (f *Forgejo) do(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, f.baseURL+path, rd)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "token "+f.token)
+	req.Header.Set("Accept", accept)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		defer resp.Body.Close()
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("forgejo %s %s: %s: %s", method, path, resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return resp, nil
+}
+
+type forgejoPR struct {
+	Number int64  `json:"number"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	State  string `json:"state"`
+	Draft  bool   `json:"draft"`
+	User   struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	Head struct {
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		SHA string `json:"sha"`
+	} `json:"base"`
+}
+
+func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, error) {
+	resp, err := f.do(ctx, http.MethodGet, f.repoPath(ref), nil, "application/json")
+	if err != nil {
+		return PullRequest{}, err
+	}
+	defer resp.Body.Close()
+	var p forgejoPR
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		return PullRequest{}, fmt.Errorf("decode pull request: %w", err)
+	}
+	return PullRequest{
+		Ref:     ref,
+		Title:   p.Title,
+		Body:    p.Body,
+		Author:  p.User.Login,
+		HeadSHA: p.Head.SHA,
+		BaseSHA: p.Base.SHA,
+		State:   p.State,
+		Draft:   p.Draft,
+	}, nil
+}
+
+func (f *Forgejo) GetDiff(ctx context.Context, ref PRRef) (string, error) {
+	resp, err := f.do(ctx, http.MethodGet, f.repoPath(ref)+".diff", nil, "text/plain")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxDiffBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read diff: %w", err)
+	}
+	if len(b) > MaxDiffBytes {
+		return "", ErrDiffTooLarge
+	}
+	return string(b), nil
+}
+
+type forgejoReviewComment struct {
+	Path        string `json:"path"`
+	Body        string `json:"body"`
+	NewPosition int64  `json:"new_position"`
+}
+
+type forgejoCreateReview struct {
+	Event    string                 `json:"event"`
+	Body     string                 `json:"body"`
+	CommitID string                 `json:"commit_id"`
+	Comments []forgejoReviewComment `json:"comments"`
+}
+
+func (f *Forgejo) PostReview(ctx context.Context, ref PRRef, review Review) error {
+	if !review.Event.Valid() {
+		return fmt.Errorf("review event %q is not allowed", review.Event)
+	}
+	if review.CommitID == "" {
+		return errors.New("review commit id is required")
+	}
+	req := forgejoCreateReview{
+		Event:    string(review.Event),
+		Body:     review.Body,
+		CommitID: review.CommitID,
+		Comments: make([]forgejoReviewComment, 0, len(review.Comments)),
+	}
+	for _, c := range review.Comments {
+		if c.Line <= 0 {
+			return fmt.Errorf("comment on %s has invalid line %d", c.Path, c.Line)
+		}
+		req.Comments = append(req.Comments, forgejoReviewComment{Path: c.Path, Body: c.Body, NewPosition: int64(c.Line)})
+	}
+	resp, err := f.do(ctx, http.MethodPost, f.repoPath(ref)+"/reviews", req, "application/json")
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
+}
