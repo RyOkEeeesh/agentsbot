@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
@@ -27,6 +28,7 @@ const maxRememberedDeliveries = 1000
 type Pipeline struct {
 	Forge forge.Client
 	Log   *slog.Logger
+	Prep  prep.Options // 除外パターンとサイズ上限
 
 	// done は投稿まで終えた配信 ID（X-Forgejo-Delivery）。同じ配信の再送だけを弾く。
 	// 人が再依頼したときは配信 ID が変わるので、head が同じでもレビューし直す。
@@ -36,8 +38,8 @@ type Pipeline struct {
 	doneOrder []string
 }
 
-func New(fc forge.Client, log *slog.Logger) *Pipeline {
-	return &Pipeline{Forge: fc, Log: log, done: map[string]bool{}}
+func New(fc forge.Client, log *slog.Logger, opts prep.Options) *Pipeline {
+	return &Pipeline{Forge: fc, Log: log, Prep: opts, done: map[string]bool{}}
 }
 
 // Handle は queue から呼ばれる。ctx は同じ PR に新しい依頼が来るとキャンセルされる。
@@ -77,7 +79,14 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 			return fmt.Errorf("parse diff: %w", err)
 		}
 
-		review := fixedReview(pr, files, len(diff))
+		opts, err := p.prepOptions(ctx, ref, pr.BaseSHA)
+		if err != nil {
+			return err
+		}
+		prepared := prep.Prepare(files, opts)
+		log.Debug("diff prepared", "files", len(prepared.Files), "skipped", len(prepared.Skipped), "bytes", len(prepared.Text))
+
+		review := fixedReview(pr, prepared, len(diff))
 
 		// diff の取得中に push されていたら、古い head へのレビューになるのでやり直す。
 		latest, err := p.Forge.GetPullRequest(ctx, ref)
@@ -98,9 +107,28 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 		if err := p.Forge.PostReview(ctx, ref, review); err != nil {
 			return fmt.Errorf("post review: %w", err)
 		}
-		log.Info("review posted", "head", pr.HeadSHA, "files", len(files), "comments", len(review.Comments))
+		log.Info("review posted", "head", pr.HeadSHA, "files", len(prepared.Files), "skipped", len(prepared.Skipped), "comments", len(review.Comments))
 		return nil
 	}
+}
+
+// prepOptions は bot 全体の設定に、リポジトリの除外ファイルのパターンを足す。
+// 除外ファイルは base 側から読む。PR の中で除外ファイルを書き換えて、自分の変更を外せないようにするため。
+func (p *Pipeline) prepOptions(ctx context.Context, ref forge.PRRef, baseSHA string) (prep.Options, error) {
+	opts := p.Prep
+	data, err := p.Forge.GetFile(ctx, ref, baseSHA, prep.IgnoreFile)
+	if errors.Is(err, forge.ErrNotFound) {
+		return opts, nil
+	}
+	if err != nil {
+		return opts, fmt.Errorf("get %s: %w", prep.IgnoreFile, err)
+	}
+	base := opts.Exclude
+	if base == nil {
+		base = prep.DefaultExclude
+	}
+	opts.Exclude = append(append([]string{}, base...), prep.ParseIgnore(data)...)
+	return opts, nil
 }
 
 // Verdict はレビューの判定（手順 4 でエージェントが返す）。
@@ -122,12 +150,20 @@ func EventFor(v Verdict) forge.ReviewEvent {
 	return forge.EventApprove
 }
 
-// fixedReview は最小版の固定文レビュー。最初の追加行に、行番号の位置確認用のコメントを 1 件付ける。
-func fixedReview(pr forge.PullRequest, files []prep.File, diffBytes int) forge.Review {
-	body := fmt.Sprintf("reviewbot（最小版）: diff を取得しました。\n\n- head: `%s`\n- ファイル数: %d\n- diff のサイズ: %d バイト",
-		pr.HeadSHA, len(files), diffBytes)
-	r := forge.Review{CommitID: pr.HeadSHA, Event: EventFor(VerdictComment), Body: body}
-	if path, line, ok := prep.FirstAddedLine(files); ok {
+// fixedReview は最小版の固定文レビュー。前処理の結果を書き、
+// 本文に載せた最初の追加行に、行番号の位置確認用のコメントを 1 件付ける。
+func fixedReview(pr forge.PullRequest, prepared prep.Prepared, diffBytes int) forge.Review {
+	var b strings.Builder
+	fmt.Fprintf(&b, "reviewbot（最小版）: diff を取得しました。\n\n- head: `%s`\n- diff のサイズ: %d バイト\n- レビュー対象: %d ファイル（%d バイト）\n",
+		pr.HeadSHA, diffBytes, len(prepared.Files), len(prepared.Text))
+	if len(prepared.Skipped) > 0 {
+		fmt.Fprintf(&b, "\n本文に載せなかったファイル（%d 件）:\n\n", len(prepared.Skipped))
+		for _, s := range prepared.Skipped {
+			fmt.Fprintf(&b, "- `%s`: %s\n", s.Path, skipLabel(s))
+		}
+	}
+	r := forge.Review{CommitID: pr.HeadSHA, Event: EventFor(VerdictComment), Body: b.String()}
+	if path, line, ok := prep.FirstAddedLine(prepared.Files); ok {
 		r.Comments = append(r.Comments, forge.ReviewComment{
 			Path: path,
 			Line: line,
@@ -135,6 +171,18 @@ func fixedReview(pr forge.PullRequest, files []prep.File, diffBytes int) forge.R
 		})
 	}
 	return r
+}
+
+func skipLabel(s prep.Skipped) string {
+	switch s.Reason {
+	case prep.SkipExcluded:
+		return fmt.Sprintf("除外パターン `%s`", s.Pattern)
+	case prep.SkipBinary:
+		return "バイナリ"
+	case prep.SkipLimit:
+		return "サイズかファイル数の上限"
+	}
+	return string(s.Reason)
 }
 
 func (p *Pipeline) isDone(delivery string) bool {

@@ -6,9 +6,11 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"testing"
 
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/webhook"
 )
 
@@ -16,17 +18,31 @@ type fakeForge struct {
 	heads  []string // GetPullRequest のたびに先頭から返す（最後の値は使い回す）
 	calls  int
 	draft  bool
+	diff   string            // 空なら defaultDiff
+	ignore map[string]string // base の commit ごとの .reviewbotignore
 	posted []forge.Review
 }
+
+const defaultDiff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n x\n+y\n"
 
 func (f *fakeForge) GetPullRequest(_ context.Context, ref forge.PRRef) (forge.PullRequest, error) {
 	i := min(f.calls, len(f.heads)-1)
 	f.calls++
-	return forge.PullRequest{Ref: ref, HeadSHA: f.heads[i], State: "open", Draft: f.draft}, nil
+	return forge.PullRequest{Ref: ref, HeadSHA: f.heads[i], BaseSHA: "base", State: "open", Draft: f.draft}, nil
 }
 
 func (f *fakeForge) GetDiff(context.Context, forge.PRRef) (string, error) {
-	return "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n x\n+y\n", nil
+	if f.diff != "" {
+		return f.diff, nil
+	}
+	return defaultDiff, nil
+}
+
+func (f *fakeForge) GetFile(_ context.Context, _ forge.PRRef, commit, path string) ([]byte, error) {
+	if c, ok := f.ignore[commit]; ok && path == prep.IgnoreFile {
+		return []byte(c), nil
+	}
+	return nil, forge.ErrNotFound
 }
 
 func (f *fakeForge) PostReview(_ context.Context, _ forge.PRRef, r forge.Review) error {
@@ -40,7 +56,7 @@ func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)
 
 func TestPostsFixedReviewOncePerDelivery(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1"}}
-	p := New(ff, quiet())
+	p := New(ff, quiet(), prep.Options{})
 
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"}) // 同じ配信の再送
@@ -59,7 +75,7 @@ func TestPostsFixedReviewOncePerDelivery(t *testing.T) {
 
 func TestRetriesWhenHeadMoves(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1", "h2", "h2"}}
-	p := New(ff, quiet())
+	p := New(ff, quiet(), prep.Options{})
 
 	if err := p.run(context.Background(), ref, quiet()); err != nil {
 		t.Fatal(err)
@@ -71,7 +87,7 @@ func TestRetriesWhenHeadMoves(t *testing.T) {
 
 func TestGivesUpWhenHeadKeepsMoving(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1", "h2", "h3", "h4", "h5", "h6", "h7"}}
-	p := New(ff, quiet())
+	p := New(ff, quiet(), prep.Options{})
 
 	if err := p.run(context.Background(), ref, quiet()); !errors.Is(err, ErrHeadMoved) {
 		t.Fatalf("err = %v", err)
@@ -83,7 +99,7 @@ func TestGivesUpWhenHeadKeepsMoving(t *testing.T) {
 
 func TestSkipsDraft(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1"}, draft: true}
-	New(ff, quiet()).Handle(context.Background(), webhook.Event{Ref: ref})
+	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref})
 	if len(ff.posted) != 0 {
 		t.Error("should not post on draft")
 	}
@@ -105,7 +121,7 @@ func TestEventFor(t *testing.T) {
 
 func TestReRequestOnSameHeadReviewsAgain(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1"}}
-	p := New(ff, quiet())
+	p := New(ff, quiet(), prep.Options{})
 
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d2"}) // 人による再依頼
@@ -116,11 +132,48 @@ func TestReRequestOnSameHeadReviewsAgain(t *testing.T) {
 }
 
 func TestForgetsOldDeliveries(t *testing.T) {
-	p := New(&fakeForge{heads: []string{"h1"}}, quiet())
+	p := New(&fakeForge{heads: []string{"h1"}}, quiet(), prep.Options{})
 	for i := range maxRememberedDeliveries + 1 {
 		p.markDone(strconv.Itoa(i))
 	}
 	if len(p.done) != maxRememberedDeliveries || len(p.doneOrder) != maxRememberedDeliveries {
 		t.Errorf("remembered %d / %d", len(p.done), len(p.doneOrder))
+	}
+}
+
+func TestExcludedFilesAreListedAndNotCommented(t *testing.T) {
+	goSum := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1 +1 @@\n-x v1\n+x v2\n"
+	ff := &fakeForge{heads: []string{"h1"}, diff: goSum + defaultDiff}
+	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+
+	if len(ff.posted) != 1 {
+		t.Fatalf("posted %d reviews", len(ff.posted))
+	}
+	r := ff.posted[0]
+	if len(r.Comments) != 1 || r.Comments[0].Path != "a.go" {
+		t.Errorf("comments = %+v", r.Comments)
+	}
+	if !strings.Contains(r.Body, "- `go.sum`: 除外パターン `go.sum`") || !strings.Contains(r.Body, "レビュー対象: 1 ファイル") {
+		t.Errorf("body = %s", r.Body)
+	}
+}
+
+func TestIgnoreFileFromBase(t *testing.T) {
+	gen := "diff --git a/gen/x.go b/gen/x.go\n--- a/gen/x.go\n+++ b/gen/x.go\n@@ -1 +1 @@\n-a\n+b\n"
+	goSum := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1 +1 @@\n-x v1\n+x v2\n"
+	ff := &fakeForge{
+		heads:  []string{"h1"},
+		diff:   gen + goSum + defaultDiff,
+		ignore: map[string]string{"base": "# 生成物\ngen/\n\n!go.sum\n"},
+	}
+	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+
+	if len(ff.posted) != 1 {
+		t.Fatalf("posted %d reviews", len(ff.posted))
+	}
+	body := ff.posted[0].Body
+	if !strings.Contains(body, "- `gen/x.go`: 除外パターン `gen/`") || strings.Contains(body, "`go.sum`") ||
+		!strings.Contains(body, "レビュー対象: 2 ファイル") {
+		t.Errorf("body = %s", body)
 	}
 }

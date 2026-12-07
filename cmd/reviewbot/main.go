@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/pipeline"
+	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/queue"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/webhook"
 )
@@ -25,6 +28,7 @@ type config struct {
 	WebhookSecret string
 	Reviewer      string
 	LogLevel      slog.Level
+	Prep          prep.Options
 }
 
 func loadConfig() (config, error) {
@@ -37,6 +41,16 @@ func loadConfig() (config, error) {
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(getenv("REVIEWBOT_LOG_LEVEL", "info"))); err != nil {
 		return c, fmt.Errorf("REVIEWBOT_LOG_LEVEL: %w", err)
+	}
+	if v, ok := os.LookupEnv("REVIEWBOT_EXCLUDE"); ok {
+		c.Prep.Exclude = splitList(v) // 空文字なら何も除外しない
+	}
+	var err error
+	if c.Prep.MaxBytes, err = getint("REVIEWBOT_MAX_DIFF_BYTES", prep.DefaultMaxBytes); err != nil {
+		return c, err
+	}
+	if c.Prep.MaxFiles, err = getint("REVIEWBOT_MAX_FILES", prep.DefaultMaxFiles); err != nil {
+		return c, err
 	}
 	if c.ForgejoToken == "" {
 		return c, errors.New("REVIEWBOT_FORGEJO_TOKEN is required")
@@ -52,6 +66,36 @@ func getenv(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func getint(key string, def int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s: 正の整数を指定してください: %q", key, v)
+	}
+	return n, nil
+}
+
+func excludeForLog(ex []string) string {
+	if ex == nil {
+		ex = prep.DefaultExclude
+	}
+	return strings.Join(ex, ",")
+}
+
+// splitList はカンマ区切りの値を分ける（前後の空白と空の要素は捨てる）。
+func splitList(v string) []string {
+	out := []string{}
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func main() {
@@ -72,7 +116,7 @@ func run() error {
 	defer stop()
 
 	fc := forge.NewForgejo(cfg.ForgejoURL, cfg.ForgejoToken, &http.Client{Timeout: 60 * time.Second})
-	pl := pipeline.New(fc, log)
+	pl := pipeline.New(fc, log, cfg.Prep)
 	q := queue.New()
 	queueDone := make(chan struct{})
 	go func() {
@@ -102,7 +146,8 @@ func run() error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "reviewer", cfg.Reviewer)
+		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "reviewer", cfg.Reviewer,
+			"exclude", excludeForLog(cfg.Prep.Exclude), "max_diff_bytes", cfg.Prep.MaxBytes, "max_files", cfg.Prep.MaxFiles)
 		errc <- srv.ListenAndServe()
 	}()
 

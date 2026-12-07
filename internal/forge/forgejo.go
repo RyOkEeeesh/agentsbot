@@ -15,6 +15,9 @@ import (
 // MaxDiffBytes を超える diff は読み込まない（メモリを守るための上限。レビュー対象の上限は prep 側で決める）。
 const MaxDiffBytes = 20 << 20
 
+// MaxFileBytes を超えるファイルは GetFile で読み込まない（除外ファイルなど小さい設定ファイルを読む用途）。
+const MaxFileBytes = 64 << 10
+
 // ErrDiffTooLarge は diff が MaxDiffBytes を超えたときに返す。
 var ErrDiffTooLarge = errors.New("diff too large")
 
@@ -62,6 +65,10 @@ func (f *Forgejo) do(ctx context.Context, method, path string, body any, accept 
 	}
 	if resp.StatusCode/100 != 2 {
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("forgejo %s %s: %w", method, path, ErrNotFound)
+		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("forgejo %s %s: %s: %s", method, path, resp.Status, strings.TrimSpace(string(msg)))
 	}
@@ -121,6 +128,28 @@ func (f *Forgejo) GetDiff(ctx context.Context, ref PRRef) (string, error) {
 		return "", ErrDiffTooLarge
 	}
 	return string(b), nil
+}
+
+func (f *Forgejo) GetFile(ctx context.Context, ref PRRef, commit, path string) ([]byte, error) {
+	segs := strings.Split(path, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	p := fmt.Sprintf("/api/v1/repos/%s/%s/raw/%s?ref=%s",
+		url.PathEscape(ref.Owner), url.PathEscape(ref.Repo), strings.Join(segs, "/"), url.QueryEscape(commit))
+	resp, err := f.do(ctx, http.MethodGet, p, nil, "*/*")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if len(b) > MaxFileBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, MaxFileBytes)
+	}
+	return b, nil
 }
 
 type forgejoReviewComment struct {

@@ -3,6 +3,7 @@ package forge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,5 +80,27 @@ func TestForgejoPostReviewRejectsUnknownEvent(t *testing.T) {
 	err := c.PostReview(context.Background(), PRRef{}, Review{CommitID: "abc", Event: "PENDING"})
 	if err == nil {
 		t.Fatal("expected error for PENDING")
+	}
+}
+
+func TestForgejoGetFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/raw/.reviewbotignore" && r.URL.Query().Get("ref") == "b1" {
+			io.WriteString(w, "dist/\n")
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := NewForgejo(srv.URL, "tkn", srv.Client())
+	ref := PRRef{Forge: "forgejo", Owner: "o", Repo: "r", Number: 1}
+
+	b, err := c.GetFile(context.Background(), ref, "b1", ".reviewbotignore")
+	if err != nil || string(b) != "dist/\n" {
+		t.Fatalf("GetFile = %q, %v", b, err)
+	}
+	if _, err := c.GetFile(context.Background(), ref, "other", ".reviewbotignore"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
 	}
 }

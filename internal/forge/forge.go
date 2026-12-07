@@ -3,8 +3,12 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
+
+// ErrNotFound は GetFile でファイルがなかったときに返す。
+var ErrNotFound = errors.New("not found")
 
 // PRRef は forge をまたいで PR を一意に指す識別子。
 type PRRef struct {
@@ -69,5 +73,7 @@ type Review struct {
 type Client interface {
 	GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, error)
 	GetDiff(ctx context.Context, ref PRRef) (string, error)
+	// GetFile は commit 時点のファイルの中身を返す。ファイルがなければ ErrNotFound。
+	GetFile(ctx context.Context, ref PRRef, commit, path string) ([]byte, error)
 	PostReview(ctx context.Context, ref PRRef, review Review) error
 }
