@@ -21,24 +21,36 @@ const maxAttempts = 3
 // ErrHeadMoved は何度やり直しても head が落ち着かなかったときに返す。
 var ErrHeadMoved = errors.New("head moved during review")
 
+// maxRememberedDeliveries は、重複排除のために覚えておく配信 ID の数。
+const maxRememberedDeliveries = 1000
+
 type Pipeline struct {
 	Forge forge.Client
 	Log   *slog.Logger
 
-	mu       sync.Mutex
-	reviewed map[string]bool // PR+head_sha → 投稿済み（手順 5 で SQLite に移す）
+	// done は投稿まで終えた配信 ID（X-Forgejo-Delivery）。同じ配信の再送だけを弾く。
+	// 人が再依頼したときは配信 ID が変わるので、head が同じでもレビューし直す。
+	// 手順 5 で SQLite に移す。
+	mu        sync.Mutex
+	done      map[string]bool
+	doneOrder []string
 }
 
 func New(fc forge.Client, log *slog.Logger) *Pipeline {
-	return &Pipeline{Forge: fc, Log: log, reviewed: map[string]bool{}}
+	return &Pipeline{Forge: fc, Log: log, done: map[string]bool{}}
 }
 
 // Handle は queue から呼ばれる。ctx は同じ PR に新しい依頼が来るとキャンセルされる。
 func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	log := p.Log.With("pr", ev.Ref, "delivery", ev.Delivery)
+	if p.isDone(ev.Delivery) {
+		log.Info("skip: delivery already handled")
+		return
+	}
 	err := p.run(ctx, ev.Ref, log)
 	switch {
 	case err == nil:
+		p.markDone(ev.Delivery)
 	case errors.Is(err, context.Canceled):
 		log.Info("review canceled (superseded or shutting down)")
 	default:
@@ -56,11 +68,6 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 			log.Info("skip: pull request is not open or is draft", "state", pr.State, "draft", pr.Draft)
 			return nil
 		}
-		if p.isReviewed(ref, pr.HeadSHA) {
-			log.Info("skip: already reviewed this head", "head", pr.HeadSHA)
-			return nil
-		}
-
 		diff, err := p.Forge.GetDiff(ctx, ref)
 		if err != nil {
 			return fmt.Errorf("get diff: %w", err)
@@ -91,7 +98,6 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 		if err := p.Forge.PostReview(ctx, ref, review); err != nil {
 			return fmt.Errorf("post review: %w", err)
 		}
-		p.markReviewed(ref, pr.HeadSHA)
 		log.Info("review posted", "head", pr.HeadSHA, "files", len(files), "comments", len(review.Comments))
 		return nil
 	}
@@ -131,16 +137,28 @@ func fixedReview(pr forge.PullRequest, files []prep.File, diffBytes int) forge.R
 	return r
 }
 
-func (p *Pipeline) key(ref forge.PRRef, sha string) string { return ref.Key() + "@" + sha }
-
-func (p *Pipeline) isReviewed(ref forge.PRRef, sha string) bool {
+func (p *Pipeline) isDone(delivery string) bool {
+	if delivery == "" {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.reviewed[p.key(ref, sha)]
+	return p.done[delivery]
 }
 
-func (p *Pipeline) markReviewed(ref forge.PRRef, sha string) {
+func (p *Pipeline) markDone(delivery string) {
+	if delivery == "" {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.reviewed[p.key(ref, sha)] = true
+	if p.done[delivery] {
+		return
+	}
+	p.done[delivery] = true
+	p.doneOrder = append(p.doneOrder, delivery)
+	if len(p.doneOrder) > maxRememberedDeliveries {
+		delete(p.done, p.doneOrder[0])
+		p.doneOrder = p.doneOrder[1:]
+	}
 }
