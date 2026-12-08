@@ -11,6 +11,7 @@ import (
 
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
+	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/runner"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/webhook"
 )
 
@@ -18,6 +19,7 @@ type fakeForge struct {
 	heads  []string // GetPullRequest のたびに先頭から返す（最後の値は使い回す）
 	calls  int
 	draft  bool
+	states []string          // GetPullRequest のたびの state（空なら "open"）
 	diff   string            // 空なら defaultDiff
 	files  map[string]string // "commit:path" → 中身（GetFile 用）
 	posted []forge.Review
@@ -28,7 +30,11 @@ const defaultDiff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,
 func (f *fakeForge) GetPullRequest(_ context.Context, ref forge.PRRef) (forge.PullRequest, error) {
 	i := min(f.calls, len(f.heads)-1)
 	f.calls++
-	return forge.PullRequest{Ref: ref, HeadSHA: f.heads[i], BaseSHA: "base", MergeBase: "mb", State: "open", Draft: f.draft}, nil
+	state := "open"
+	if len(f.states) > 0 {
+		state = f.states[min(f.calls-1, len(f.states)-1)]
+	}
+	return forge.PullRequest{Ref: ref, HeadSHA: f.heads[i], BaseSHA: "base", MergeBase: "mb", State: state, Draft: f.draft}, nil
 }
 
 func (f *fakeForge) GetDiff(context.Context, forge.PRRef) (string, error) {
@@ -50,32 +56,79 @@ func (f *fakeForge) PostReview(_ context.Context, _ forge.PRRef, r forge.Review)
 	return nil
 }
 
+// fakeRunner は決まった結果を返し、受け取った依頼を覚えておく。
+type fakeRunner struct {
+	result runner.Result
+	err    error
+	got    []runner.Request
+}
+
+func (f *fakeRunner) Review(_ context.Context, req runner.Request) (runner.Result, error) {
+	f.got = append(f.got, req)
+	return f.result, f.err
+}
+
+func approve() *fakeRunner {
+	return &fakeRunner{result: runner.Result{Verdict: "approve", Summary: "よさそうです"}}
+}
+
 var ref = forge.PRRef{Forge: "forgejo", Owner: "o", Repo: "r", Number: 1}
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func TestPostsFixedReviewOncePerDelivery(t *testing.T) {
+func TestPostsAgentReviewOncePerDelivery(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1"}}
-	p := New(ff, quiet(), prep.Options{})
+	fr := &fakeRunner{result: runner.Result{
+		Verdict: "request_changes",
+		Summary: "直してほしい点があります",
+		Comments: []runner.Comment{
+			{Path: "a.go", Line: 2, Body: "ここ"},
+			{Path: "a.go", Line: 40, Body: "diff の外"},
+		},
+	}}
+	p := New(ff, fr, quiet(), prep.Options{})
 
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"}) // 同じ配信の再送
 
-	if len(ff.posted) != 1 {
-		t.Fatalf("posted %d reviews", len(ff.posted))
+	if len(ff.posted) != 1 || len(fr.got) != 1 {
+		t.Fatalf("posted %d reviews, ran %d", len(ff.posted), len(fr.got))
+	}
+	if fr.got[0].PR.HeadSHA != "h1" || !strings.Contains(fr.got[0].Prepared.Text, "     2 +y") {
+		t.Errorf("request = %+v", fr.got[0])
 	}
 	r := ff.posted[0]
-	if r.CommitID != "h1" || r.Event != forge.EventApprove {
+	if r.CommitID != "h1" || r.Event != forge.EventRequestChanges {
 		t.Errorf("review = %+v", r)
 	}
 	if len(r.Comments) != 1 || r.Comments[0].Path != "a.go" || r.Comments[0].Line != 2 {
 		t.Errorf("comments = %+v", r.Comments)
 	}
+	if !strings.HasPrefix(r.Body, "直してほしい点があります\n") || !strings.Contains(r.Body, "**`a.go:40`**\n\ndiff の外") {
+		t.Errorf("body = %s", r.Body)
+	}
+}
+
+func TestSkipsWhenClosedDuringReview(t *testing.T) {
+	ff := &fakeForge{heads: []string{"h1"}, states: []string{"open", "closed"}}
+	New(ff, approve(), quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	if len(ff.posted) != 0 {
+		t.Errorf("posted = %+v", ff.posted)
+	}
+}
+
+func TestRunnerFailureDoesNotPost(t *testing.T) {
+	ff := &fakeForge{heads: []string{"h1"}}
+	p := New(ff, &fakeRunner{err: errors.New("agent did not finish")}, quiet(), prep.Options{})
+	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	if len(ff.posted) != 0 || p.isDone("d1") {
+		t.Errorf("posted = %+v", ff.posted)
+	}
 }
 
 func TestRetriesWhenHeadMoves(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1", "h2", "h2"}}
-	p := New(ff, quiet(), prep.Options{})
+	p := New(ff, approve(), quiet(), prep.Options{})
 
 	if err := p.run(context.Background(), ref, quiet()); err != nil {
 		t.Fatal(err)
@@ -87,7 +140,7 @@ func TestRetriesWhenHeadMoves(t *testing.T) {
 
 func TestGivesUpWhenHeadKeepsMoving(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1", "h2", "h3", "h4", "h5", "h6", "h7"}}
-	p := New(ff, quiet(), prep.Options{})
+	p := New(ff, approve(), quiet(), prep.Options{})
 
 	if err := p.run(context.Background(), ref, quiet()); !errors.Is(err, ErrHeadMoved) {
 		t.Fatalf("err = %v", err)
@@ -99,7 +152,7 @@ func TestGivesUpWhenHeadKeepsMoving(t *testing.T) {
 
 func TestSkipsDraft(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1"}, draft: true}
-	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref})
+	New(ff, approve(), quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref})
 	if len(ff.posted) != 0 {
 		t.Error("should not post on draft")
 	}
@@ -121,7 +174,7 @@ func TestEventFor(t *testing.T) {
 
 func TestReRequestOnSameHeadReviewsAgain(t *testing.T) {
 	ff := &fakeForge{heads: []string{"h1"}}
-	p := New(ff, quiet(), prep.Options{})
+	p := New(ff, approve(), quiet(), prep.Options{})
 
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d2"}) // 人による再依頼
@@ -132,7 +185,7 @@ func TestReRequestOnSameHeadReviewsAgain(t *testing.T) {
 }
 
 func TestForgetsOldDeliveries(t *testing.T) {
-	p := New(&fakeForge{heads: []string{"h1"}}, quiet(), prep.Options{})
+	p := New(&fakeForge{heads: []string{"h1"}}, approve(), quiet(), prep.Options{})
 	for i := range maxRememberedDeliveries + 1 {
 		p.markDone(strconv.Itoa(i))
 	}
@@ -141,20 +194,20 @@ func TestForgetsOldDeliveries(t *testing.T) {
 	}
 }
 
-func TestExcludedFilesAreListedAndNotCommented(t *testing.T) {
+func TestExcludedFilesAreNotSentButListed(t *testing.T) {
 	goSum := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1 +1 @@\n-x v1\n+x v2\n"
 	ff := &fakeForge{heads: []string{"h1"}, diff: goSum + defaultDiff}
-	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	fr := approve()
+	New(ff, fr, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 
 	if len(ff.posted) != 1 {
 		t.Fatalf("posted %d reviews", len(ff.posted))
 	}
-	r := ff.posted[0]
-	if len(r.Comments) != 1 || r.Comments[0].Path != "a.go" {
-		t.Errorf("comments = %+v", r.Comments)
+	if text := fr.got[0].Prepared.Text; strings.Contains(text, "go.sum") || !strings.Contains(text, "a.go") {
+		t.Errorf("sent text = %s", text)
 	}
-	if !strings.Contains(r.Body, "- `go.sum`: 除外パターン `go.sum`") || !strings.Contains(r.Body, "レビュー対象: 1 ファイル") {
-		t.Errorf("body = %s", r.Body)
+	if r := ff.posted[0]; r.Event != forge.EventApprove || !strings.Contains(r.Body, "- `go.sum`: 除外パターン `go.sum`") {
+		t.Errorf("review = %+v", r)
 	}
 }
 
@@ -166,14 +219,14 @@ func TestIgnoreFileFromBase(t *testing.T) {
 		diff:  gen + goSum + defaultDiff,
 		files: map[string]string{"base:.reviewbotignore": "# 生成物\ngen/\n\n!go.sum\n"},
 	}
-	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	New(ff, approve(), quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 
 	if len(ff.posted) != 1 {
 		t.Fatalf("posted %d reviews", len(ff.posted))
 	}
 	body := ff.posted[0].Body
 	if !strings.Contains(body, "- `gen/x.go`: 除外パターン `gen/`") || strings.Contains(body, "`go.sum`") ||
-		!strings.Contains(body, "レビュー対象: 2 ファイル") {
+		!strings.Contains(body, "<details>") {
 		t.Errorf("body = %s", body)
 	}
 }
@@ -189,7 +242,7 @@ func TestLockFileIsSummarized(t *testing.T) {
 			"h1:go.sum":   "x v2 h1:b\n",
 		},
 	}
-	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	New(ff, approve(), quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 
 	if len(ff.posted) != 1 {
 		t.Fatalf("posted %d reviews", len(ff.posted))
@@ -207,7 +260,7 @@ func TestLockFileSummaryFailureDoesNotStopReview(t *testing.T) {
 		diff:  goSum + defaultDiff,
 		files: map[string]string{"h1:go.sum": "broken\n"},
 	}
-	New(ff, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	New(ff, approve(), quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 
 	if len(ff.posted) != 1 || !strings.Contains(ff.posted[0].Body, "go.sum (依存の変更を要約できませんでした)") {
 		t.Errorf("posted = %+v", ff.posted)

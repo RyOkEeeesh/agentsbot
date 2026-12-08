@@ -17,7 +17,7 @@ func TestForgejoGetPullRequestAndDiff(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/api/v1/repos/kaji-dev/kakebo/pulls/7":
-			io.WriteString(w, `{"number":7,"title":"t","body":"b","state":"open","draft":true,"user":{"login":"agent"},"head":{"sha":"h1"},"base":{"sha":"b1"},"merge_base":"m1"}`)
+			io.WriteString(w, `{"number":7,"title":"t","body":"b","state":"open","draft":true,"user":{"login":"agent"},"head":{"sha":"h1"},"base":{"sha":"b1"},"merge_base":"m1","html_url":"https://f/kaji-dev/kakebo/pulls/7"}`)
 		case "/api/v1/repos/kaji-dev/kakebo/pulls/7.diff":
 			io.WriteString(w, "diff --git a/x b/x\n")
 		default:
@@ -33,7 +33,7 @@ func TestForgejoGetPullRequestAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pr.HeadSHA != "h1" || pr.BaseSHA != "b1" || pr.MergeBase != "m1" || !pr.Draft || pr.Author != "agent" || pr.State != "open" {
+	if pr.HeadSHA != "h1" || pr.BaseSHA != "b1" || pr.MergeBase != "m1" || pr.URL != "https://f/kaji-dev/kakebo/pulls/7" || !pr.Draft || pr.Author != "agent" || pr.State != "open" {
 		t.Errorf("unexpected pr: %+v", pr)
 	}
 

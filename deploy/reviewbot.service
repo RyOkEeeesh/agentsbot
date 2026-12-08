@@ -7,13 +7,16 @@ Documentation=https://forgejo.kaji.fyi/kaji-dev/reviewbot
 [Service]
 ExecStart=%h/.local/bin/reviewbot
 EnvironmentFile=%h/.config/reviewbot/env
+# レビューは Orca のエージェントに頼む（orca CLI は PATH に入っていない）
+Environment=REVIEWBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
+Environment=REVIEWBOT_MODEL=gemini-4-hydrogen
 Restart=on-failure
 RestartSec=5
 # journal を読めない環境でも見られるよう、ログはファイルに出す（ディレクトリは先に作っておく）
 StandardOutput=append:%h/.local/state/reviewbot/reviewbot.log
 StandardError=append:%h/.local/state/reviewbot/reviewbot.log
-# SIGTERM で実行中のレビューをキャンセルし、HTTP サーバーを閉じるまで待つ
-TimeoutStopSec=30
+# SIGTERM で実行中のレビューをキャンセルし、Orca のワークスペースを片付けるまで待つ
+TimeoutStopSec=90
 
 [Install]
 WantedBy=default.target

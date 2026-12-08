@@ -67,7 +67,7 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestValidLinesAndFirstAdded(t *testing.T) {
+func TestValidLines(t *testing.T) {
 	files, err := Parse(sample)
 	if err != nil {
 		t.Fatal(err)
@@ -88,10 +88,5 @@ func TestValidLinesAndFirstAdded(t *testing.T) {
 	}
 	if !v["new.txt"][2] {
 		t.Error("new.txt:2 should be valid")
-	}
-
-	path, line, ok := FirstAddedLine(files)
-	if !ok || path != "main.go" || line != 2 {
-		t.Errorf("FirstAddedLine = %s:%d %v", path, line, ok)
 	}
 }

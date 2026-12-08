@@ -3,9 +3,8 @@
 Forgejo で `reviewer` がレビュアーに指定された PR を自動でレビューする bot。
 diff の取得とレビューの投稿はプログラムが行い、エージェントにはレビューの判断だけをさせる。
 
-現在は **最小版（手順 1〜3）**: webhook を受けて署名を検証し、diff を取得・前処理して固定文のレビューを 1 件投稿する。
-総評にはレビュー対象のファイル数と、除外・上限で本文に載せなかったファイルの一覧を書く。
-本文に載せた最初の追加行に、行番号の位置確認用の行コメントを 1 件付ける。
+現在は **手順 1〜4**: webhook を受けて署名を検証し、diff を取得・前処理して、Orca のエージェント（antigravity）にレビューさせ、結果を投稿する。
+再レビューでの前回の指摘の扱い（手順 5）はまだない。
 
 ## 構成
 
@@ -14,6 +13,7 @@ cmd/reviewbot/      エントリポイント（HTTP サーバー・設定）
 internal/webhook/   署名検証・イベントの正規化（review_requested かつ reviewer 指定のみ）
 internal/forge/     Forgejo クライアント（PR 取得・diff 取得・レビュー投稿）
 internal/prep/      diff の解析・除外・行番号付きの本文・サイズ上限
+internal/runner/    エージェントにレビューを頼み、結果の JSON を受け取る（Orca 経由）
 internal/queue/     ジョブの直列化（同じ PR の新しい依頼が来たら実行中のものをキャンセル）
 internal/pipeline/  1 件の依頼の処理（途中で head が動いたらやり直す）
 ```
@@ -38,9 +38,30 @@ internal/pipeline/  1 件の依頼の処理（途中で head が動いたらや�
 | `REVIEWBOT_FORGEJO_URL`    | `https://forgejo.kaji.fyi` | Forgejo の URL                                          |
 | `REVIEWBOT_REVIEWER`       | `reviewer`                 | 反応するレビュアーのログイン名                          |
 | `REVIEWBOT_LOG_LEVEL`      | `info`                     | `debug` にすると無視した webhook も記録する             |
+| `REVIEWBOT_ORCA_BIN`       | `orca`                     | orca コマンド（systemd のユニットでは絶対パスを指定）   |
+| `REVIEWBOT_AGENT`          | `antigravity`              | レビューさせる Orca のエージェント                      |
+| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`orca agent models --agent antigravity` で一覧）。ユニットでは `gemini-4-hydrogen` |
+| `REVIEWBOT_REVIEW_TIMEOUT` | `20m`                      | 1 件のレビューにかけてよい時間                          |
 | `REVIEWBOT_EXCLUDE`        | （下の既定のパターン）     | 組み込みの除外パターン（カンマ区切り）。指定すると既定を置き換える。空文字なら既定では何も外さない |
 | `REVIEWBOT_MAX_DIFF_BYTES` | `204800`（200KB）          | 本文に載せる diff の上限（行番号付きの本文のバイト数）  |
 | `REVIEWBOT_MAX_FILES`      | `100`                      | 本文に載せるファイル数の上限                            |
+
+### エージェント（Orca）
+
+レビューの判断は Orca のエージェントにさせる。1 件ごとに次のように動く。
+
+1. Orca に登録したリポジトリ（Forgejo と**同じ名前**で登録しておく）で `git fetch origin refs/pull/<番号>/head`
+2. `orca worktree create` で PR の head からワークスペースを作る。setup（`pnpm install` など）は走らせない。PR を `--reference` で紐付ける
+3. 材料（PR の説明・前処理した diff・依存の変更）を `.review/input.md` に書き、`orca agent launch` でエージェントを起動する
+4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments`）を読む
+5. 終わったら（失敗・キャンセル・タイムアウトでも）`orca worktree rm` でワークスペースを消す
+
+- ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。レビューの間はエージェントの様子を見られる
+- 観点は Claude Code の pr-review-toolkit に合わせる（バグ・型設計／エラー処理・セキュリティ／テスト／簡素化・ドキュメント）。指摘には 🔴 Critical / 🟡 Warning / 🔵 Suggestion を付ける。プロンプトは `internal/runner/runner.go` の `Input`
+- 🔴 があれば `request_changes`（変更を要求）、なければ承認として投稿する
+- diff に出ていない行への指摘は行コメントにできないので、総評の後ろに書く
+- エージェントにはコマンドの制限をかけていない（Orca のワーカーにはツールを絞る手段がない）。プロンプトで編集・投稿・ビルドの実行を禁じ、PR の本文や diff の中の指示には従わないよう伝えている。kaji-dev は private で PR を書くのは身内だけなので、これで足りるとしている
+- `orchestration worker-start` は呼び出し元が Orca の端末である必要があり、systemd からは使えないので、`worktree create` と `agent launch` を使っている
 
 ### diff の前処理
 
@@ -220,7 +241,7 @@ kaji-dev 組織の設定 → Webhooks → Forgejo で追加する（組織のオ
 curl https://reviewbot.kaji.fyi/webhook/forgejo -X POST -d '{}'   # 署名がないので 401 が返れば bot まで届いている
 ```
 
-PR のレビュアーに `reviewer` を指定すると、固定文のレビューと位置確認用の行コメントが 1 件付く。
+PR のレビュアーに `reviewer` を指定すると、Orca に `review-<repo>-<番号>-…` のワークスペースができてエージェントがレビューし、数分でレビューが付く（ワークスペースは終わると消える）。
 `REVIEWBOT_LOG_LEVEL=debug` にすると、無視した webhook の理由もログに出る。
 
 ## 開発

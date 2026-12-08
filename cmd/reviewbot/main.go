@@ -18,6 +18,7 @@ import (
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/pipeline"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/queue"
+	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/runner"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/webhook"
 )
 
@@ -29,6 +30,10 @@ type config struct {
 	Reviewer      string
 	LogLevel      slog.Level
 	Prep          prep.Options
+	OrcaBin       string
+	Agent         string
+	Model         string
+	ReviewTimeout time.Duration
 }
 
 func loadConfig() (config, error) {
@@ -38,6 +43,9 @@ func loadConfig() (config, error) {
 		ForgejoToken:  os.Getenv("REVIEWBOT_FORGEJO_TOKEN"),
 		WebhookSecret: os.Getenv("REVIEWBOT_WEBHOOK_SECRET"),
 		Reviewer:      getenv("REVIEWBOT_REVIEWER", "reviewer"),
+		OrcaBin:       getenv("REVIEWBOT_ORCA_BIN", "orca"),
+		Agent:         getenv("REVIEWBOT_AGENT", "antigravity"),
+		Model:         os.Getenv("REVIEWBOT_MODEL"),
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(getenv("REVIEWBOT_LOG_LEVEL", "info"))); err != nil {
 		return c, fmt.Errorf("REVIEWBOT_LOG_LEVEL: %w", err)
@@ -51,6 +59,9 @@ func loadConfig() (config, error) {
 	}
 	if c.Prep.MaxFiles, err = getint("REVIEWBOT_MAX_FILES", prep.DefaultMaxFiles); err != nil {
 		return c, err
+	}
+	if c.ReviewTimeout, err = time.ParseDuration(getenv("REVIEWBOT_REVIEW_TIMEOUT", "20m")); err != nil || c.ReviewTimeout <= 0 {
+		return c, fmt.Errorf("REVIEWBOT_REVIEW_TIMEOUT: 正の時間（例: 20m）を指定してください")
 	}
 	if c.ForgejoToken == "" {
 		return c, errors.New("REVIEWBOT_FORGEJO_TOKEN is required")
@@ -116,7 +127,7 @@ func run() error {
 	defer stop()
 
 	fc := forge.NewForgejo(cfg.ForgejoURL, cfg.ForgejoToken, &http.Client{Timeout: 60 * time.Second})
-	pl := pipeline.New(fc, log, cfg.Prep)
+	pl := pipeline.New(fc, runner.NewOrca(cfg.OrcaBin, cfg.Agent, cfg.Model, cfg.ReviewTimeout, log), log, cfg.Prep)
 	q := queue.New()
 	queueDone := make(chan struct{})
 	go func() {
@@ -147,7 +158,8 @@ func run() error {
 	errc := make(chan error, 1)
 	go func() {
 		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "reviewer", cfg.Reviewer,
-			"exclude", excludeForLog(cfg.Prep.Exclude), "max_diff_bytes", cfg.Prep.MaxBytes, "max_files", cfg.Prep.MaxFiles)
+			"exclude", excludeForLog(cfg.Prep.Exclude), "max_diff_bytes", cfg.Prep.MaxBytes, "max_files", cfg.Prep.MaxFiles,
+			"agent", cfg.Agent, "model", cfg.Model, "review_timeout", cfg.ReviewTimeout)
 		errc <- srv.ListenAndServe()
 	}()
 

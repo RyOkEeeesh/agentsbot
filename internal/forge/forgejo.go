@@ -91,6 +91,7 @@ type forgejoPR struct {
 		SHA string `json:"sha"`
 	} `json:"base"`
 	MergeBase string `json:"merge_base"`
+	HTMLURL   string `json:"html_url"`
 }
 
 func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, error) {
@@ -113,6 +114,7 @@ func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, e
 		MergeBase: p.MergeBase,
 		State:     p.State,
 		Draft:     p.Draft,
+		URL:       p.HTMLURL,
 	}, nil
 }
 

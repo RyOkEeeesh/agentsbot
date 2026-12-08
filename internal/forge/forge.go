@@ -37,6 +37,7 @@ type PullRequest struct {
 	MergeBase string
 	State     string // "open" / "closed"
 	Draft     bool
+	URL       string // ブラウザで開く PR のページ
 }
 
 // ReviewEvent はレビューの種類。

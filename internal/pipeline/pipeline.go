@@ -1,6 +1,6 @@
 // Package pipeline は 1 件のレビュー依頼を「PR 取得 → diff 取得 → 前処理 → レビュー → 投稿」の順に処理する。
 //
-// 今は最小版で、エージェントは呼ばずに固定文のレビューを投稿する（手順 4 で runner に置き換える）。
+// レビューの判断だけを runner（エージェント）に任せ、行番号の検証と投稿はここで行う。
 package pipeline
 
 import (
@@ -13,6 +13,7 @@ import (
 
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
+	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/runner"
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/webhook"
 )
 
@@ -26,9 +27,10 @@ var ErrHeadMoved = errors.New("head moved during review")
 const maxRememberedDeliveries = 1000
 
 type Pipeline struct {
-	Forge forge.Client
-	Log   *slog.Logger
-	Prep  prep.Options // 除外パターンとサイズ上限
+	Forge  forge.Client
+	Runner runner.Runner
+	Log    *slog.Logger
+	Prep   prep.Options // 除外パターンとサイズ上限
 
 	// done は投稿まで終えた配信 ID（X-Forgejo-Delivery）。同じ配信の再送だけを弾く。
 	// 人が再依頼したときは配信 ID が変わるので、head が同じでもレビューし直す。
@@ -38,8 +40,8 @@ type Pipeline struct {
 	doneOrder []string
 }
 
-func New(fc forge.Client, log *slog.Logger, opts prep.Options) *Pipeline {
-	return &Pipeline{Forge: fc, Log: log, Prep: opts, done: map[string]bool{}}
+func New(fc forge.Client, rn runner.Runner, log *slog.Logger, opts prep.Options) *Pipeline {
+	return &Pipeline{Forge: fc, Runner: rn, Log: log, Prep: opts, done: map[string]bool{}}
 }
 
 // Handle は queue から呼ばれる。ctx は同じ PR に新しい依頼が来るとキャンセルされる。
@@ -87,12 +89,21 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 		prepared.Deps = p.depsSummary(ctx, ref, pr, files, prepared.Skipped, log)
 		log.Debug("diff prepared", "files", len(prepared.Files), "skipped", len(prepared.Skipped), "bytes", len(prepared.Text))
 
-		review := fixedReview(pr, prepared, len(diff))
+		log.Info("review started", "head", pr.HeadSHA, "files", len(prepared.Files), "skipped", len(prepared.Skipped))
+		result, err := p.Runner.Review(ctx, runner.Request{PR: pr, Prepared: prepared})
+		if err != nil {
+			return fmt.Errorf("run review: %w", err)
+		}
+		review := buildReview(pr, prepared, result, prep.ValidLines(files))
 
-		// diff の取得中に push されていたら、古い head へのレビューになるのでやり直す。
+		// レビューの間に push されていたら、古い head へのレビューになるのでやり直す。
 		latest, err := p.Forge.GetPullRequest(ctx, ref)
 		if err != nil {
 			return fmt.Errorf("recheck pull request: %w", err)
+		}
+		if latest.State != "open" || latest.Draft {
+			log.Info("skip: pull request was closed or turned draft during review", "state", latest.State, "draft", latest.Draft)
+			return nil
 		}
 		if latest.HeadSHA != pr.HeadSHA {
 			if attempt >= maxAttempts {
@@ -108,7 +119,7 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 		if err := p.Forge.PostReview(ctx, ref, review); err != nil {
 			return fmt.Errorf("post review: %w", err)
 		}
-		log.Info("review posted", "head", pr.HeadSHA, "files", len(prepared.Files), "skipped", len(prepared.Skipped), "comments", len(review.Comments))
+		log.Info("review posted", "head", pr.HeadSHA, "verdict", result.Verdict, "event", review.Event, "comments", len(review.Comments))
 		return nil
 	}
 }
@@ -207,29 +218,42 @@ func EventFor(v Verdict) forge.ReviewEvent {
 	return forge.EventApprove
 }
 
-// fixedReview は最小版の固定文レビュー。前処理の結果を書き、
-// 本文に載せた最初の追加行に、行番号の位置確認用のコメントを 1 件付ける。
-func fixedReview(pr forge.PullRequest, prepared prep.Prepared, diffBytes int) forge.Review {
+// buildReview はエージェントの結果を投稿の形にする。
+// diff に出ていない行への指摘は Forgejo に弾かれるので、行コメントにせず総評の後ろに書く。
+// 載せなかったファイルと依存の変更は、人にも見えるよう折りたたんで付ける。
+func buildReview(pr forge.PullRequest, prepared prep.Prepared, res runner.Result, valid map[string]map[int]bool) forge.Review {
+	r := forge.Review{CommitID: pr.HeadSHA, Event: EventFor(Verdict(res.Verdict))}
 	var b strings.Builder
-	fmt.Fprintf(&b, "reviewbot（最小版）: diff を取得しました。\n\n- head: `%s`\n- diff のサイズ: %d バイト\n- レビュー対象: %d ファイル（%d バイト）\n",
-		pr.HeadSHA, diffBytes, len(prepared.Files), len(prepared.Text))
-	if len(prepared.Skipped) > 0 {
-		fmt.Fprintf(&b, "\n本文に載せなかったファイル（%d 件）:\n\n", len(prepared.Skipped))
-		for _, s := range prepared.Skipped {
-			fmt.Fprintf(&b, "- `%s`: %s\n", s.Path, skipLabel(s))
+	b.WriteString(strings.TrimSpace(res.Summary))
+	b.WriteString("\n")
+	var stray []runner.Comment
+	for _, c := range res.Comments {
+		if valid[c.Path][c.Line] {
+			r.Comments = append(r.Comments, forge.ReviewComment{Path: c.Path, Line: c.Line, Body: c.Body})
+		} else {
+			stray = append(stray, c)
 		}
 	}
-	if prepared.Deps != "" {
-		fmt.Fprintf(&b, "\n依存の変更（lock ファイルの要約）:\n\n```\n%s```\n", prepared.Deps)
+	if len(stray) > 0 {
+		b.WriteString("\n### diff の外への指摘\n")
+		for _, c := range stray {
+			fmt.Fprintf(&b, "\n**`%s:%d`**\n\n%s\n", c.Path, c.Line, strings.TrimSpace(c.Body))
+		}
 	}
-	r := forge.Review{CommitID: pr.HeadSHA, Event: EventFor(VerdictComment), Body: b.String()}
-	if path, line, ok := prep.FirstAddedLine(prepared.Files); ok {
-		r.Comments = append(r.Comments, forge.ReviewComment{
-			Path: path,
-			Line: line,
-			Body: fmt.Sprintf("位置確認用のコメントです。この行は `%s` の新しいファイル側の %d 行目のはずです。", path, line),
-		})
+	if len(prepared.Skipped) > 0 || prepared.Deps != "" {
+		b.WriteString("\n<details><summary>reviewbot の前処理</summary>\n\n")
+		if len(prepared.Skipped) > 0 {
+			fmt.Fprintf(&b, "diff に載せなかったファイル（%d 件）:\n\n", len(prepared.Skipped))
+			for _, s := range prepared.Skipped {
+				fmt.Fprintf(&b, "- `%s`: %s\n", s.Path, skipLabel(s))
+			}
+		}
+		if prepared.Deps != "" {
+			fmt.Fprintf(&b, "\n依存の変更（lock ファイルの要約）:\n\n```\n%s```\n", prepared.Deps)
+		}
+		b.WriteString("\n</details>\n")
 	}
+	r.Body = b.String()
 	return r
 }
 

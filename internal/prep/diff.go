@@ -156,20 +156,6 @@ func ValidLines(files []File) map[string]map[int]bool {
 	return out
 }
 
-// FirstAddedLine は最初の追加行の位置を返す（行コメントの位置確認用）。
-func FirstAddedLine(files []File) (path string, line int, ok bool) {
-	for _, f := range files {
-		for _, h := range f.Hunks {
-			for _, l := range h.Lines {
-				if l.Kind == Added {
-					return f.NewPath, l.NewLine, true
-				}
-			}
-		}
-	}
-	return "", 0, false
-}
-
 func parseHunkHeader(line string) (oldStart, oldCount, newStart, newCount int, err error) {
 	// "@@ -l[,s] +l[,s] @@ ..."
 	rest := strings.TrimPrefix(line, "@@ ")
