@@ -158,12 +158,20 @@ func TestSkipsDraft(t *testing.T) {
 	}
 }
 
+// approve と言っていても指摘が付いていれば LGTM ではない。
+func TestApproveWithCommentsRequestsChanges(t *testing.T) {
+	res := runner.Result{Verdict: "approve", Summary: "s", Comments: []runner.Comment{{Path: "a.go", Line: 1, Body: "b"}}}
+	if got := buildReview(forge.PullRequest{}, prep.Prepared{}, res, nil).Event; got != forge.EventRequestChanges {
+		t.Errorf("event = %q, want %q", got, forge.EventRequestChanges)
+	}
+}
+
 func TestEventFor(t *testing.T) {
 	cases := map[Verdict]forge.ReviewEvent{
 		VerdictApprove:        forge.EventApprove,
-		VerdictComment:        forge.EventApprove,
+		VerdictComment:        forge.EventRequestChanges,
 		VerdictRequestChanges: forge.EventRequestChanges,
-		"unknown":             forge.EventApprove,
+		"unknown":             forge.EventRequestChanges,
 	}
 	for v, want := range cases {
 		if got := EventFor(v); got != want {
