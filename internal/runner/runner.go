@@ -3,10 +3,12 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
@@ -41,10 +43,14 @@ type Runner interface {
 // ParseResult はエージェントが書いた JSON を読み、形を確かめる。
 func ParseResult(data []byte) (Result, error) {
 	var r Result
-	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&r); err != nil {
 		return r, fmt.Errorf("decode result: %w", err)
+	}
+	// Decode は最初の 1 値で止まるので、後ろに何もないことを確かめる
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return r, errors.New("decode result: unexpected data after JSON")
 	}
 	switch r.Verdict {
 	case "approve", "comment", "request_changes":

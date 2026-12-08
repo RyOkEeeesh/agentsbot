@@ -127,6 +127,8 @@ func (o *Orca) wait(ctx context.Context, path string) (Result, error) {
 				return r, nil
 			}
 			if lastErr != nil {
+				// このあとワークスペースごと消えるので、中身の先頭を残す
+				o.Log.Warn("broken review result", "head", string(data[:min(len(data), 500)]), "err", err)
 				return Result{}, err
 			}
 			lastErr = err

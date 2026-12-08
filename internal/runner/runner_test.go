@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,12 +24,18 @@ func TestParseResult(t *testing.T) {
 	if err != nil || r.Verdict != "comment" || len(r.Comments) != 1 {
 		t.Fatalf("ParseResult = %+v, %v", r, err)
 	}
+	if _, err := ParseResult([]byte(ok + "\n")); err != nil {
+		t.Errorf("trailing newline: %v", err)
+	}
 	for _, bad := range []string{
 		`{"verdict":"lgtm","summary":"s"}`,
 		`{"verdict":"approve","summary":" "}`,
 		`{"verdict":"approve","summary":"s","comments":[{"path":"a.go","line":0,"body":"b"}]}`,
 		`{"verdict":"approve","summary":"s","extra":1}`,
 		`{"verdict":"approve",`,
+		ok + ` 以上です`,
+		ok + ok,
+		ok + `}`,
 	} {
 		if _, err := ParseResult([]byte(bad)); err == nil {
 			t.Errorf("ParseResult(%s) should fail", bad)
@@ -139,6 +146,20 @@ func TestOrcaReviewPassesModel(t *testing.T) {
 	}
 	if l := strings.Join(f.launch, " "); !strings.HasSuffix(l, "--model gemini-4-hydrogen") {
 		t.Errorf("launch = %s", l)
+	}
+}
+
+func TestOrcaReviewLogsBrokenResult(t *testing.T) {
+	f := &fakeOrca{wt: t.TempDir()}
+	f.onLaunch = func(wt string) { writeResult(t, wt, "壊れた結果"+strings.Repeat("x", 1000)+"末尾") }
+	var log bytes.Buffer
+	o := newTestOrca(f, time.Second)
+	o.Log = slog.New(slog.NewTextHandler(&log, nil))
+	if _, err := o.Review(context.Background(), req); err == nil {
+		t.Fatal("Review should fail")
+	}
+	if got := log.String(); !strings.Contains(got, "壊れた結果") || strings.Contains(got, "末尾") {
+		t.Errorf("log = %s", got)
 	}
 }
 
