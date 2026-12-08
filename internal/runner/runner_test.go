@@ -59,6 +59,28 @@ func TestInput(t *testing.T) {
 	}
 }
 
+func TestInputFence(t *testing.T) {
+	long := func(n int) string { return strings.Repeat("`", n) }
+	// 本文・依存の要約・diff のどれに長い並びがあっても、3 つの囲みはそれより長くなる
+	for i := range 3 {
+		parts := []string{"body\n", "deps\n", "diff\n"}
+		parts[i] = long(6) + "\n"
+		in := Input(Request{
+			PR:       forge.PullRequest{Body: parts[0]},
+			Prepared: prep.Prepared{Deps: parts[1], Text: parts[2]},
+		})
+		fences := 0
+		for _, line := range strings.Split(in, "\n") {
+			if line == long(7) {
+				fences++
+			}
+		}
+		if fences != 6 {
+			t.Errorf("part %d: got %d fence lines, want 6:\n%s", i, fences, in)
+		}
+	}
+}
+
 // fakeOrca は orca と git の呼び出しを記録し、agent launch で onLaunch を走らせる。
 type fakeOrca struct {
 	mu       sync.Mutex

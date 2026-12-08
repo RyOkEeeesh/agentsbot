@@ -134,9 +134,10 @@ Claude Code の pr-review-toolkit と同じく、次の 4 つの観点で順に 
 - 作成者: %s
 
 `, pr.HeadSHA, ResultFile, ResultFile, ResultFile, pr.Title, pr.Author)
-	b.WriteString("本文:\n\n````\n")
+	fence := fenceFor(pr.Body, req.Prepared.Deps, req.Prepared.Text)
+	b.WriteString("本文:\n\n" + fence + "\n")
 	b.WriteString(pr.Body)
-	b.WriteString("\n````\n")
+	b.WriteString("\n" + fence + "\n")
 
 	if len(req.Prepared.Skipped) > 0 {
 		b.WriteString("\n## diff に載せていないファイル\n\n必要ならワークスペースから読んでください。\n\n")
@@ -145,12 +146,29 @@ Claude Code の pr-review-toolkit と同じく、次の 4 つの観点で順に 
 		}
 	}
 	if req.Prepared.Deps != "" {
-		b.WriteString("\n## 依存の変更（lock ファイルの要約）\n\n````\n")
+		b.WriteString("\n## 依存の変更（lock ファイルの要約）\n\n" + fence + "\n")
 		b.WriteString(req.Prepared.Deps)
-		b.WriteString("````\n")
+		b.WriteString(fence + "\n")
 	}
-	b.WriteString("\n## diff（行番号は新ファイル側）\n\n````\n")
+	b.WriteString("\n## diff（行番号は新ファイル側）\n\n" + fence + "\n")
 	b.WriteString(req.Prepared.Text)
-	b.WriteString("````\n")
+	b.WriteString(fence + "\n")
 	return b.String()
+}
+
+// fenceFor は中身で閉じないように、一番長いバッククォートの並びより 1 つ長い囲み（最短 4 つ）を返す。
+func fenceFor(parts ...string) string {
+	longest := 3
+	for _, s := range parts {
+		run := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] == '`' {
+				run++
+				longest = max(longest, run)
+			} else {
+				run = 0
+			}
+		}
+	}
+	return strings.Repeat("`", longest+1)
 }
