@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -87,14 +88,23 @@ type fakeOrca struct {
 	calls    []string
 	wt       string
 	onLaunch func(wt string)
-	launch   []string // agent launch の引数
+	launch   []string               // agent launch の引数
+	agents   func() ([]byte, error) // agent list の応答
 }
 
 func (f *fakeOrca) run(_ context.Context, _ string, name string, args ...string) ([]byte, error) {
+	cmd := strings.Join(args[:2], " ")
+	// agent list は回数が時間で変わるので記録しない
+	if cmd == "agent list" {
+		if f.agents != nil {
+			return f.agents()
+		}
+		return []byte(`{"ok":true}`), nil
+	}
 	f.mu.Lock()
-	f.calls = append(f.calls, name+" "+strings.Join(args[:2], " "))
+	f.calls = append(f.calls, name+" "+cmd)
 	f.mu.Unlock()
-	switch strings.Join(args[:2], " ") {
+	switch cmd {
 	case "repo show":
 		return []byte(`{"ok":true,"result":{"repo":{"path":"/repos/kakebo"}}}`), nil
 	case "worktree create":
@@ -203,6 +213,67 @@ func TestOrcaReviewCleansUpOnTimeoutAndCancel(t *testing.T) {
 	}
 	if !strings.HasSuffix(f.called(), "orca worktree rm") {
 		t.Errorf("calls = %s", f.called())
+	}
+}
+
+func TestOrcaReviewAgentState(t *testing.T) {
+	const (
+		starting = `{"state":"done","lastAssistantMessage":null}`
+		working  = `{"state":"working"}`
+		replied  = `{"state":"done","lastAssistantMessage":"ok"}`
+		gone     = ``
+		broken   = `error`
+		// raw: の後ろは agent list の出力そのもの
+		invalid  = `raw:invalid`
+		notOK    = `raw:{"ok":false,"result":{"agents":[]}}`
+		noAgents = `raw:{"ok":true,"result":{}}`
+	)
+	for _, tc := range []struct {
+		name    string
+		states  []string // agent list が順に返す状態。最後のものを繰り返す
+		writeAt int      // この回の agent list の間に結果を書く（0 なら書かない）
+		wantErr string
+	}{
+		{name: "結果を書かずに終了", states: []string{starting, working, replied}, wantErr: "without writing"},
+		{name: "動いているのを見逃して終了", states: []string{replied}, wantErr: "without writing"},
+		{name: "プロセスが消えた", states: []string{working, gone}, wantErr: "without writing"},
+		{name: "起動中は待つ", states: []string{gone, starting}, wantErr: "did not finish"},
+		{name: "状態確認の失敗では諦めない", states: []string{working, broken}, wantErr: "did not finish"},
+		{name: "JSON でない出力では諦めない", states: []string{working, invalid}, wantErr: "did not finish"},
+		{name: "ok でない出力では諦めない", states: []string{working, notOK}, wantErr: "did not finish"},
+		{name: "一覧がない出力では諦めない", states: []string{working, noAgents}, wantErr: "did not finish"},
+		{name: "blocked は待つ", states: []string{working, `{"state":"blocked"}`}, wantErr: "did not finish"},
+		{name: "waiting は待つ", states: []string{working, `{"state":"waiting"}`}, wantErr: "did not finish"},
+		{name: "ターンの合間は待つ", states: []string{working, replied, replied, working}, wantErr: "did not finish"},
+		{name: "停止寸前で再開したら数え直す", states: slices.Concat(
+			[]string{working}, slices.Repeat([]string{replied}, stoppedPolls-1),
+			[]string{working}, slices.Repeat([]string{replied}, stoppedPolls-1),
+			[]string{working}), wantErr: "did not finish"},
+		{name: "1 つでも稼働中なら待つ", states: []string{working + "," + replied}, wantErr: "did not finish"},
+		{name: "終了とみなす直前に書かれた結果", states: []string{working, replied}, writeAt: 1 + stoppedPolls},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeOrca{wt: t.TempDir(), onLaunch: func(string) {}}
+			n := 0
+			f.agents = func() ([]byte, error) {
+				s := tc.states[min(n, len(tc.states)-1)]
+				n++
+				if n == tc.writeAt {
+					writeResult(t, f.wt, `{"verdict":"approve","summary":"ok"}`)
+				}
+				if s == broken {
+					return nil, errors.New("orca is down")
+				}
+				if raw, ok := strings.CutPrefix(s, "raw:"); ok {
+					return []byte(raw), nil
+				}
+				return []byte(`{"ok":true,"result":{"agents":[` + s + `]}}`), nil
+			}
+			_, err := newTestOrca(f, 300*time.Millisecond).Review(context.Background(), req)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("err = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

@@ -111,16 +111,25 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	if _, err := o.run(ctx, "", o.Bin, launch...); err != nil {
 		return Result{}, fmt.Errorf("launch agent: %w", err)
 	}
-	return o.wait(ctx, filepath.Join(wt, ResultFile))
+	return o.wait(ctx, wt)
 }
+
+// stoppedPolls 回続けてエージェントが止まって見えたら、終わったとみなす（Poll が 5 秒なら約 30 秒）。
+const stoppedPolls = 6
 
 // wait は結果ファイルが現れるまで待つ。読めない JSON が続けて 2 回出たら諦める
 // （エージェントには tmp に書いてから mv するよう頼んでいるので、普通は書きかけを読まない）。
-func (o *Orca) wait(ctx context.Context, path string) (Result, error) {
+// エージェントが動いた後に done になるか一覧から消え、結果がないままなら、タイムアウトを待たずに諦める。
+// 起動直後も done と出るので、working などか返答を一度見るまでは終了とみなさない。
+// shortcut: 一度も動かずに終わった起動失敗は起動中と区別できず、タイムアウトまで待つ。Orca が区別できる状態を出したら直す。
+func (o *Orca) wait(ctx context.Context, wt string) (Result, error) {
+	path := filepath.Join(wt, ResultFile)
 	var lastErr error
+	ran, stopped := false, 0
 	t := time.NewTicker(o.Poll)
 	defer t.Stop()
 	for {
+		// 状態を見た後に結果ファイルを読むので、終了の直前に書かれた結果は取りこぼさない
 		if data, err := os.ReadFile(path); err == nil {
 			r, err := ParseResult(data)
 			if err == nil {
@@ -134,6 +143,8 @@ func (o *Orca) wait(ctx context.Context, path string) (Result, error) {
 			lastErr = err
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return Result{}, err
+		} else if stopped >= stoppedPolls {
+			return Result{}, errors.New("agent stopped without writing a result")
 		}
 		select {
 		case <-ctx.Done():
@@ -143,7 +154,48 @@ func (o *Orca) wait(ctx context.Context, path string) (Result, error) {
 			return Result{}, ctx.Err()
 		case <-t.C:
 		}
+		agents, err := o.agents(ctx, wt)
+		if err != nil {
+			o.Log.Warn("check review agent", "path", wt, "err", err)
+			stopped = 0
+			continue
+		}
+		idle := true
+		for _, a := range agents {
+			idle = idle && a.State == "done"
+			ran = ran || a.State != "done" || a.LastAssistantMessage != ""
+		}
+		if ran && idle {
+			stopped++
+		} else {
+			stopped = 0
+		}
 	}
+}
+
+type agentStatus struct {
+	State                string `json:"state"` // working, blocked, waiting, done
+	LastAssistantMessage string `json:"lastAssistantMessage"`
+}
+
+// agents はワークスペースのエージェントの状態を返す。
+func (o *Orca) agents(ctx context.Context, wt string) ([]agentStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // 固まっても結果ファイルを見に戻れるように
+	defer cancel()
+	out, err := o.run(ctx, "", o.Bin, "agent", "list", "--worktree", "path:"+wt, "--json")
+	if err != nil {
+		return nil, err
+	}
+	var listed struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Agents []agentStatus `json:"agents"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &listed); err != nil || !listed.OK || listed.Result.Agents == nil {
+		return nil, fmt.Errorf("agent list: unexpected output: %s", out)
+	}
+	return listed.Result.Agents, nil
 }
 
 func (o *Orca) repoPath(ctx context.Context, repo string) (string, error) {
