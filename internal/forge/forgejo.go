@@ -15,8 +15,8 @@ import (
 // MaxDiffBytes を超える diff は読み込まない（メモリを守るための上限。レビュー対象の上限は prep 側で決める）。
 const MaxDiffBytes = 20 << 20
 
-// MaxFileBytes を超えるファイルは GetFile で読み込まない（除外ファイルなど小さい設定ファイルを読む用途）。
-const MaxFileBytes = 64 << 10
+// MaxFileBytes を超えるファイルは GetFile で読み込まない（メモリを守るための上限。lock ファイルも読むので大きめ）。
+const MaxFileBytes = 16 << 20
 
 // ErrDiffTooLarge は diff が MaxDiffBytes を超えたときに返す。
 var ErrDiffTooLarge = errors.New("diff too large")
@@ -90,6 +90,7 @@ type forgejoPR struct {
 	Base struct {
 		SHA string `json:"sha"`
 	} `json:"base"`
+	MergeBase string `json:"merge_base"`
 }
 
 func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, error) {
@@ -103,14 +104,15 @@ func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, e
 		return PullRequest{}, fmt.Errorf("decode pull request: %w", err)
 	}
 	return PullRequest{
-		Ref:     ref,
-		Title:   p.Title,
-		Body:    p.Body,
-		Author:  p.User.Login,
-		HeadSHA: p.Head.SHA,
-		BaseSHA: p.Base.SHA,
-		State:   p.State,
-		Draft:   p.Draft,
+		Ref:       ref,
+		Title:     p.Title,
+		Body:      p.Body,
+		Author:    p.User.Login,
+		HeadSHA:   p.Head.SHA,
+		BaseSHA:   p.Base.SHA,
+		MergeBase: p.MergeBase,
+		State:     p.State,
+		Draft:     p.Draft,
 	}, nil
 }
 

@@ -32,9 +32,11 @@ type PullRequest struct {
 	Body    string
 	Author  string
 	HeadSHA string
-	BaseSHA string
-	State   string // "open" / "closed"
-	Draft   bool
+	BaseSHA string // base ブランチの先端
+	// MergeBase は base と head の分岐点。PR の diff はここからの差分になる。
+	MergeBase string
+	State     string // "open" / "closed"
+	Draft     bool
 }
 
 // ReviewEvent はレビューの種類。
