@@ -1,0 +1,19 @@
+# reviewbot をユーザーサービスとして常駐させる（README の「常駐化」を参照）。
+# 置き場所: ~/.config/systemd/user/reviewbot.service
+[Unit]
+Description=reviewbot (Forgejo PR review bot)
+Documentation=https://forgejo.kaji.fyi/kaji-dev/reviewbot
+
+[Service]
+ExecStart=%h/.local/bin/reviewbot
+EnvironmentFile=%h/.config/reviewbot/env
+Restart=on-failure
+RestartSec=5
+# journal を読めない環境でも見られるよう、ログはファイルに出す（ディレクトリは先に作っておく）
+StandardOutput=append:%h/.local/state/reviewbot/reviewbot.log
+StandardError=append:%h/.local/state/reviewbot/reviewbot.log
+# SIGTERM で実行中のレビューをキャンセルし、HTTP サーバーを閉じるまで待つ
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

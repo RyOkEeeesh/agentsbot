@@ -112,9 +112,9 @@ Forgejo ─webhook─▶ Caddy (192.168.0.201, reviewbot.kaji.fyi) ─▶ review
 
 bot の 8080 番は、ファイアウォールで Caddy（192.168.0.201）からの通信だけ通す。
 
-### 起動
+### 手元での起動
 
-設定は `.env`（git 管理外）に書き、読み込んでから起動する。
+設定は `.env`（git 管理外）に書き、読み込んでから起動する。常駐させるときは下の「常駐化」を使う。
 
 ```sh
 go build -o reviewbot ./cmd/reviewbot
@@ -127,6 +127,48 @@ set -a && . ./.env && set +a && ./reviewbot
 REVIEWBOT_FORGEJO_TOKEN=...    # reviewer のトークン
 REVIEWBOT_WEBHOOK_SECRET=...   # openssl rand -hex 24 などで作る
 ```
+
+### 常駐化（systemd のユーザーサービス）
+
+192.168.0.203 の `orca` ユーザーのサービスとして動かす（sudo なし）。linger を有効にしてあるので、ログインしていなくても起動時に立ち上がる。
+ユニットファイルは `deploy/reviewbot.service`。
+
+| もの         | 置き場所                                     |
+| ------------ | -------------------------------------------- |
+| バイナリ     | `~/.local/bin/reviewbot`                     |
+| 設定         | `~/.config/reviewbot/env`（`.env` と同じ書式、権限 600） |
+| ユニット     | `~/.config/systemd/user/reviewbot.service`   |
+| ログ         | `~/.local/state/reviewbot/reviewbot.log`     |
+
+初回:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)   # シェルによっては未設定で systemctl --user が繋がらない
+loginctl enable-linger                      # 済んでいれば不要（loginctl show-user $USER -p Linger）
+mkdir -p ~/.local/bin ~/.config/reviewbot ~/.config/systemd/user ~/.local/state/reviewbot
+install -m 600 .env ~/.config/reviewbot/env
+cp deploy/reviewbot.service ~/.config/systemd/user/
+go build -o ~/.local/bin/reviewbot ./cmd/reviewbot
+systemctl --user daemon-reload
+systemctl --user enable --now reviewbot
+```
+
+更新（main をマージした後）:
+
+```sh
+go build -o ~/.local/bin/reviewbot ./cmd/reviewbot
+systemctl --user restart reviewbot
+```
+
+状態とログ:
+
+```sh
+systemctl --user status reviewbot
+tail -f ~/.local/state/reviewbot/reviewbot.log
+```
+
+- 停止・再起動では実行中のレビューをキャンセルしてから終わる。キャンセルされた依頼は人が再依頼すればやり直せる
+- ログはこのユーザーが journal を読めないためファイルに出している。ローテートはまだしていない
 
 ### Caddy
 
