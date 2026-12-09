@@ -59,13 +59,16 @@ func agySettings(home string) ([]byte, error) {
 }
 
 // agyCommand は Orca の端末で実行する行を作る。-p は確認が要る操作を待たずに拒否して終わる。
-// 終了はシェルが ExitFile に書くので、agy が起動できなくても分かる。
-func agyCommand(settingsPath, model, prompt string) string {
+// 終了はシェルが exitFile（絶対パス）に書くので、agy が起動できなくても分かる。
+// agy が .review を壊していても書けるよう、直前に、ディレクトリでない・symlink の親を消して mkdir -p し、古い exitFile を消す（symlink の先は書かない）。
+func agyCommand(settingsPath, model, prompt, exitFile string) string {
 	c := "agy --sandbox --mode accept-edits --settings " + shellQuote(settingsPath)
 	if model != "" {
 		c += " --model " + shellQuote(model)
 	}
-	return c + " -p " + shellQuote(prompt) + "; echo $? > " + ExitFile
+	d := shellQuote(filepath.Dir(exitFile))
+	f := shellQuote(exitFile)
+	return c + " -p " + shellQuote(prompt) + "; c=$?; if [ -L " + d + " ] || [ ! -d " + d + " ]; then rm -rf " + d + "; fi; mkdir -p " + d + " && rm -rf " + f + " && echo $c > " + f
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

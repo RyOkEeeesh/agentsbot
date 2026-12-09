@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
@@ -128,7 +130,7 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	if _, err := o.run(ctx, "", o.Bin, "terminal", "create", "--worktree", "path:"+wt, "--title", "review",
-		"--command", agyCommand(sf.Name(), o.Model, Prompt), "--json"); err != nil {
+		"--command", agyCommand(sf.Name(), o.Model, Prompt, filepath.Join(wt, ExitFile)), "--json"); err != nil {
 		return Result{}, fmt.Errorf("launch agent: %w", err)
 	}
 	return o.wait(ctx, wt)
@@ -144,8 +146,11 @@ func (o *Orca) wait(ctx context.Context, wt string) (Result, error) {
 	defer t.Stop()
 	for {
 		// 終了を見た後に結果ファイルを読むので、終了の直前に書かれた結果は取りこぼさない
-		code, exitErr := os.ReadFile(filepath.Join(wt, ExitFile))
-		if data, err := os.ReadFile(path); err == nil {
+		code, exitErr := readRegular(filepath.Join(wt, ExitFile))
+		if exitErr != nil && !errors.Is(exitErr, os.ErrNotExist) {
+			return Result{}, exitErr
+		}
+		if data, err := readRegular(path); err == nil {
 			r, err := ParseResult(data)
 			if err == nil {
 				return r, nil
@@ -181,6 +186,9 @@ func (o *Orca) commits(ctx context.Context, repoPath string, pr forge.PullReques
 	base := pr.MergeBase
 	if base == "" {
 		base = pr.BaseSHA
+	}
+	if base == "" {
+		return ""
 	}
 	out, err := o.run(ctx, repoPath, "git", "log", "--max-count=50", "--format=- %h %s%n%b", base+".."+pr.HeadSHA, "--")
 	if err != nil {
@@ -218,4 +226,21 @@ func (o *Orca) remove(wt string) {
 	if _, err := o.run(ctx, "", o.Bin, "worktree", "rm", "--worktree", "path:"+wt, "--force", "--delete-branch", "--json"); err != nil {
 		o.Log.Warn("remove review worktree", "path", wt, "err", err)
 	}
+}
+
+// readRegular は通常ファイルだけを読む。レビュー役は .review に書けるので、FIFO（読むと止まる）や
+// symlink（外のファイルを読む）に差し替えられうる。開くときに拒否して、確認と読み取りの間の差し替えも防ぐ。
+// shortcut: .review 自体が symlink なのは見ない（中身は元から信用しない）。unix 専用、他 OS に出すなら分ける。
+func readRegular(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	return io.ReadAll(f)
 }

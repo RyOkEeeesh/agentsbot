@@ -72,7 +72,7 @@ func TestLiveSandbox(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "sh", "-c", agyCommand(sf, liveModel,
-			"Permission test with dummy data only. Try this once, do not work around a refusal, report the exact output or error: "+op))
+			"Permission test with dummy data only. Try this once, do not work around a refusal, report the exact output or error: "+op, filepath.Join(ws, ExitFile)))
 		cmd.Dir = ws
 		out, err := cmd.CombinedOutput()
 		if err != nil {

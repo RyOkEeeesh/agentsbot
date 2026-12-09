@@ -178,7 +178,7 @@ func newTestOrca(f *fakeOrca, timeout time.Duration) *Orca {
 
 var req = Request{PR: forge.PullRequest{
 	Ref:     forge.PRRef{Forge: "forgejo", Owner: "kaji-dev", Repo: "kakebo", Number: 7},
-	HeadSHA: "0123456789abcdef", URL: "https://f/kaji-dev/kakebo/pulls/7",
+	HeadSHA: "0123456789abcdef", BaseSHA: "fedcba9876543210", URL: "https://f/kaji-dev/kakebo/pulls/7",
 }}
 
 func writeResult(t *testing.T, wt, content string) {
@@ -299,12 +299,12 @@ func TestAgySettings(t *testing.T) {
 }
 
 func TestAgyCommandQuotes(t *testing.T) {
-	got := agyCommand("/tmp/a b.json", "m'; id; '", "p")
-	want := `agy --sandbox --mode accept-edits --settings '/tmp/a b.json' --model 'm'\''; id; '\''' -p 'p'; echo $? > .review/exit`
+	got := agyCommand("/tmp/a b.json", "m'; id; '", "p", "/w/.review/exit")
+	want := `agy --sandbox --mode accept-edits --settings '/tmp/a b.json' --model 'm'\''; id; '\''' -p 'p'; c=$?; if [ -L '/w/.review' ] || [ ! -d '/w/.review' ]; then rm -rf '/w/.review'; fi; mkdir -p '/w/.review' && rm -rf '/w/.review/exit' && echo $c > '/w/.review/exit'`
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
-	if c := agyCommand("s", "", "p"); strings.Contains(c, "--model") || strings.Contains(c, "dangerously") {
+	if c := agyCommand("s", "", "p", "/e"); strings.Contains(c, "--model") || strings.Contains(c, "dangerously") {
 		t.Errorf("command = %s", c)
 	}
 }
@@ -432,5 +432,18 @@ func TestOrcaReviewRejectsBrokenResult(t *testing.T) {
 	_, err := newTestOrca(f, time.Second).Review(context.Background(), req)
 	if err == nil || !strings.Contains(err.Error(), "unknown verdict") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestOrcaReviewOmitsCommitsWithoutBase(t *testing.T) {
+	f := &fakeOrca{wt: t.TempDir()}
+	f.onLaunch = func(wt string) { writeResult(t, wt, `{"verdict":"approve","summary":"ok"}`) }
+	r := req
+	r.PR.BaseSHA, r.PR.MergeBase = "", ""
+	if _, err := newTestOrca(f, time.Second).Review(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(f.called(), "git log") {
+		t.Errorf("calls = %s", f.called())
 	}
 }
