@@ -13,7 +13,7 @@ import (
 	"net/http"
 	"strings"
 
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
 )
 
 // maxBodyBytes を超える webhook は受け付けない。

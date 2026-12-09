@@ -12,8 +12,8 @@ import (
 	"slices"
 	"strings"
 
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/prep"
 )
 
 // Request はエージェントに渡す 1 件分の材料。

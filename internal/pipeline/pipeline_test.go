@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/runner"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/webhook"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/prep"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/runner"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
 )
 
 type fakeForge struct {

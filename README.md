@@ -1,4 +1,8 @@
-# reviewbot
+# agentsbot
+
+Forgejo の PR を扱う bot をまとめたリポジトリ。今はレビュー bot（`reviewbot`）だけ。
+
+## reviewbot
 
 Forgejo で `reviewer` がレビュアーに指定された PR を自動でレビューする bot。
 diff の取得とレビューの投稿はプログラムが行い、エージェントにはレビューの判断だけをさせる。

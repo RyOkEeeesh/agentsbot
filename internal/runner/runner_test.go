@@ -15,8 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/prep"
 )
 
 func TestParseResult(t *testing.T) {

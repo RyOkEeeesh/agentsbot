@@ -2,7 +2,7 @@
 # 置き場所: ~/.config/systemd/user/reviewbot.service
 [Unit]
 Description=reviewbot (Forgejo PR review bot)
-Documentation=https://forgejo.kaji.fyi/kaji-dev/reviewbot
+Documentation=https://forgejo.kaji.fyi/kaji-dev/agentsbot
 
 [Service]
 ExecStart=%h/.local/bin/reviewbot

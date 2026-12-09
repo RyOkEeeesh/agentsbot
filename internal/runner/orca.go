@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
 )
 
 // Orca は Orca のエージェントにレビューさせる。

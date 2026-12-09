@@ -11,10 +11,10 @@ import (
 	"strings"
 	"sync"
 
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/prep"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/runner"
-	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/webhook"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/prep"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/runner"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
 )
 
 // maxAttempts は、処理の途中で head が動いたときにやり直す回数の上限。
