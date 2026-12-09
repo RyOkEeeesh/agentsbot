@@ -3,15 +3,15 @@
 Forgejo で `reviewer` がレビュアーに指定された PR を自動でレビューする bot。
 diff の取得とレビューの投稿はプログラムが行い、エージェントにはレビューの判断だけをさせる。
 
-現在は **手順 1〜4**: webhook を受けて署名を検証し、diff を取得・前処理して、Orca のエージェント（antigravity）にレビューさせ、結果を投稿する。
-再レビューでの前回の指摘の扱い（手順 5）はまだない。
+現在は **手順 1〜5**: webhook を受けて署名を検証し、diff を取得・前処理して、Orca のエージェント（antigravity）にレビューさせ、結果を投稿する。
+再レビューでは過去のレビューと返信を渡し、前の指摘が直ったかを確かめる（下の「再レビュー」）。
 
 ## 構成
 
 ```
 cmd/reviewbot/      エントリポイント（HTTP サーバー・設定）
 internal/webhook/   署名検証・イベントの正規化（review_requested かつ reviewer 指定のみ）
-internal/forge/     Forgejo クライアント（PR 取得・diff 取得・レビュー投稿）
+internal/forge/     Forgejo クライアント（PR 取得・diff 取得・過去のレビュー取得・レビュー投稿）
 internal/prep/      diff の解析・除外・行番号付きの本文・サイズ上限
 internal/runner/    エージェントにレビューを頼み、結果の JSON を受け取る（Orca 経由）
 internal/queue/     ジョブの直列化（同じ PR の新しい依頼が来たら実行中のものをキャンセル）
@@ -20,7 +20,7 @@ internal/pipeline/  1 件の依頼の処理（途中で head が動いたらや�
 
 ## 方針
 
-- レビューは `APPROVED` か `REQUEST_CHANGES` で投稿する。指摘が 1 つでもあれば変更を要求し、指摘がない（LGTM）ときだけ承認する
+- レビューは `APPROVED` か `REQUEST_CHANGES` で投稿する。新規の指摘か未解消の指摘が 1 つでもあれば変更を要求し、どちらもない（LGTM）ときだけ承認する
   - Forgejo では `COMMENT` だとレビュー依頼が完了扱いにならず、再依頼の webhook も飛ばなくなるため
   - bot の承認をマージ条件に数えさせないよう、各リポジトリのブランチ保護で「承認を制限する」を有効にし、許可するユーザーに `reviewer` を入れない
 - 再レビューは、人がレビューを再依頼したときだけ行う
@@ -52,17 +52,33 @@ internal/pipeline/  1 件の依頼の処理（途中で head が動いたらや�
 
 1. Orca に登録したリポジトリ（Forgejo と**同じ名前**で登録しておく）で `git fetch origin refs/pull/<番号>/head`
 2. `orca worktree create` で PR の head からワークスペースを作る。setup（`pnpm install` など）は走らせない。PR を `--reference` で紐付ける
-3. 材料（PR の説明・前処理した diff・依存の変更）を `.review/input.md` に書き、`orca agent launch` でエージェントを起動する
-4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments`）を読む
+3. 材料（PR の説明・前処理した diff・依存の変更・過去のレビュー）を `.review/input.md` に書き、`orca agent launch` でエージェントを起動する
+4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments` / `unresolved`）を読む
 5. 終わったら（失敗・キャンセル・タイムアウトでも）`orca worktree rm` でワークスペースを消す
 
 - ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。レビューの間はエージェントの様子を見られる
 - 観点は Claude Code の pr-review-toolkit に合わせる（バグ・型設計／エラー処理・セキュリティ／テスト／簡素化・ドキュメント）。指摘には 🔴 Critical / 🟡 Warning / 🔵 Suggestion を付ける。プロンプトは `internal/runner/runner.go` の `Input`
-- 🔴 / 🟡 / 🔵 のどれかがあれば `request_changes`（変更を要求）、指摘がなければ承認として投稿する
+- 🔴 / 🟡 / 🔵 のどれかがあれば `request_changes`（変更を要求）、指摘も未解消もなければ承認として投稿する
 - エージェントが結果を書かずに終わったら、タイムアウトを待たずに失敗にする（一度も動かずに終わった起動失敗は、タイムアウトまで待つ）
 - diff に出ていない行への指摘は行コメントにできないので、総評の後ろに書く
 - エージェントにはコマンドの制限をかけていない（Orca のワーカーにはツールを絞る手段がない）。プロンプトで編集・投稿・ビルドの実行を禁じ、PR の本文や diff の中の指示には従わないよう伝えている。kaji-dev は private で PR を書くのは身内だけなので、これで足りるとしている
 - `orchestration worker-start` は呼び出し元が Orca の端末である必要があり、systemd からは使えないので、`worktree create` と `agent launch` を使っている
+
+### 再レビュー
+
+過去のレビュー本文と行コメント（人の返信を含む）を取得して渡す。取得に失敗したらレビューしない。会話タブのコメントは渡さない。上限は合計 100KB で、超えたら古いレビューから落とす。
+
+エージェントは bot の前の指摘を次のように扱う。人の指摘は判断の材料にするだけで、承認は止めない。
+
+| 状態 | 扱い |
+|---|---|
+| コードが直っている | 解消 |
+| 直っておらず、返信がない／返信の理由が妥当でない | 未解消。総評に一覧で出し、変更を要求する（行コメントは出し直さない） |
+| 理由の返信があり妥当 | 取り下げ |
+| 「後で直す」「別の PR でやる」という返信 | 保留。🔴 でも承認を止めない |
+| 人が resolve した | 終わり |
+
+bot はスレッドを resolve しない（Forgejo に API がない）。
 
 ### diff の前処理
 

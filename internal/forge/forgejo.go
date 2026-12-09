@@ -156,6 +156,70 @@ func (f *Forgejo) GetFile(ctx context.Context, ref PRRef, commit, path string) (
 	return b, nil
 }
 
+type forgejoUser struct {
+	Login string `json:"login"`
+}
+
+func (f *Forgejo) getJSON(ctx context.Context, path string, out any) error {
+	resp, err := f.do(ctx, http.MethodGet, path, nil, "application/json")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
+}
+
+func (f *Forgejo) ListReviews(ctx context.Context, ref PRRef) ([]PastReview, error) {
+	var reviews []PastReview
+	// サーバーが 1 ページの件数を減らすことがあるので、空のページまで読む
+	for page := 1; ; page++ {
+		var list []struct {
+			ID            int64       `json:"id"`
+			State         string      `json:"state"`
+			CommitID      string      `json:"commit_id"`
+			Body          string      `json:"body"`
+			CommentsCount int         `json:"comments_count"`
+			User          forgejoUser `json:"user"`
+		}
+		if err := f.getJSON(ctx, fmt.Sprintf("%s/reviews?limit=50&page=%d", f.repoPath(ref), page), &list); err != nil {
+			return nil, err
+		}
+		if len(list) == 0 {
+			return reviews, nil
+		}
+		for _, r := range list {
+			if r.State == "PENDING" || r.State == "REQUEST_REVIEW" {
+				continue
+			}
+			past := PastReview{Author: r.User.Login, State: r.State, CommitID: r.CommitID, Body: r.Body}
+			if r.CommentsCount > 0 {
+				var comments []struct {
+					Path             string       `json:"path"`
+					Body             string       `json:"body"`
+					Position         int          `json:"position"`
+					OriginalPosition int          `json:"original_position"`
+					Resolver         *forgejoUser `json:"resolver"`
+					User             forgejoUser  `json:"user"`
+				}
+				if err := f.getJSON(ctx, fmt.Sprintf("%s/reviews/%d/comments", f.repoPath(ref), r.ID), &comments); err != nil {
+					return nil, err
+				}
+				for _, c := range comments {
+					line := c.Position
+					if line == 0 {
+						line = c.OriginalPosition
+					}
+					past.Comments = append(past.Comments, PastComment{Author: c.User.Login, Path: c.Path, Body: c.Body, Line: line, Resolved: c.Resolver != nil})
+				}
+			}
+			reviews = append(reviews, past)
+		}
+	}
+}
+
 type forgejoReviewComment struct {
 	Path        string `json:"path"`
 	Body        string `json:"body"`

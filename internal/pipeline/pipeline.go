@@ -31,10 +31,11 @@ type Pipeline struct {
 	Runner runner.Runner
 	Log    *slog.Logger
 	Prep   prep.Options // 除外パターンとサイズ上限
+	// Reviewer は bot のログイン名。過去のレビューのうち、どれが bot の指摘かをエージェントに伝える。
+	Reviewer string
 
 	// done は投稿まで終えた配信 ID（X-Forgejo-Delivery）。同じ配信の再送だけを弾く。
 	// 人が再依頼したときは配信 ID が変わるので、head が同じでもレビューし直す。
-	// 手順 5 で SQLite に移す。
 	mu        sync.Mutex
 	done      map[string]bool
 	doneOrder []string
@@ -89,8 +90,14 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 		prepared.Deps = p.depsSummary(ctx, ref, pr, files, prepared.Skipped, log)
 		log.Debug("diff prepared", "files", len(prepared.Files), "skipped", len(prepared.Skipped), "bytes", len(prepared.Text))
 
+		// 知らないまま承認しないよう、取れなければレビューしない
+		past, err := p.Forge.ListReviews(ctx, ref)
+		if err != nil {
+			return fmt.Errorf("list reviews: %w", err)
+		}
+
 		log.Info("review started", "head", pr.HeadSHA, "files", len(prepared.Files), "skipped", len(prepared.Skipped))
-		result, err := p.Runner.Review(ctx, runner.Request{PR: pr, Prepared: prepared})
+		result, err := p.Runner.Review(ctx, runner.Request{PR: pr, Prepared: prepared, Past: past, Reviewer: p.Reviewer})
 		if err != nil {
 			return fmt.Errorf("run review: %w", err)
 		}
@@ -228,6 +235,13 @@ func buildReview(pr forge.PullRequest, prepared prep.Prepared, res runner.Result
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(res.Summary))
 	b.WriteString("\n")
+	if len(res.Unresolved) > 0 {
+		r.Event = forge.EventRequestChanges
+		b.WriteString("\n### 未解消の指摘\n\n")
+		for _, u := range res.Unresolved {
+			fmt.Fprintf(&b, "- %s\n", strings.TrimSpace(u))
+		}
+	}
 	var stray []runner.Comment
 	for _, c := range res.Comments {
 		if valid[c.Path][c.Line] {

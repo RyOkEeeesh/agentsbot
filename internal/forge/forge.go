@@ -72,11 +72,26 @@ type Review struct {
 	Comments []ReviewComment
 }
 
+// PastReview は PR に投稿済みのレビュー。
+type PastReview struct {
+	Author, State, CommitID, Body string
+	Comments                      []PastComment
+}
+
+// PastComment は投稿済みの行コメント。返信も同じ Path と Line のコメントとして入る。
+type PastComment struct {
+	Author, Path, Body string
+	Line               int
+	Resolved           bool
+}
+
 // Client は forge ごとの実装が満たす interface。
 type Client interface {
 	GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, error)
 	GetDiff(ctx context.Context, ref PRRef) (string, error)
 	// GetFile は commit 時点のファイルの中身を返す。ファイルがなければ ErrNotFound。
 	GetFile(ctx context.Context, ref PRRef, commit, path string) ([]byte, error)
+	// ListReviews は投稿済みのレビューを古い順に返す。
+	ListReviews(ctx context.Context, ref PRRef) ([]PastReview, error)
 	PostReview(ctx context.Context, ref PRRef, review Review) error
 }

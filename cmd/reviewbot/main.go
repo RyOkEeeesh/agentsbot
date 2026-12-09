@@ -128,6 +128,7 @@ func run() error {
 
 	fc := forge.NewForgejo(cfg.ForgejoURL, cfg.ForgejoToken, &http.Client{Timeout: 60 * time.Second})
 	pl := pipeline.New(fc, runner.NewOrca(cfg.OrcaBin, cfg.Agent, cfg.Model, cfg.ReviewTimeout, log), log, cfg.Prep)
+	pl.Reviewer = cfg.Reviewer
 	q := queue.New()
 	queueDone := make(chan struct{})
 	go func() {

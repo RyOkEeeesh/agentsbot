@@ -23,6 +23,9 @@ type fakeForge struct {
 	diff   string            // 空なら defaultDiff
 	files  map[string]string // "commit:path" → 中身（GetFile 用）
 	posted []forge.Review
+
+	reviews    []forge.PastReview
+	reviewsErr error
 }
 
 const defaultDiff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n x\n+y\n"
@@ -49,6 +52,10 @@ func (f *fakeForge) GetFile(_ context.Context, _ forge.PRRef, commit, path strin
 		return []byte(c), nil
 	}
 	return nil, forge.ErrNotFound
+}
+
+func (f *fakeForge) ListReviews(context.Context, forge.PRRef) ([]forge.PastReview, error) {
+	return f.reviews, f.reviewsErr
 }
 
 func (f *fakeForge) PostReview(_ context.Context, _ forge.PRRef, r forge.Review) error {
@@ -272,5 +279,35 @@ func TestLockFileSummaryFailureDoesNotStopReview(t *testing.T) {
 
 	if len(ff.posted) != 1 || !strings.Contains(ff.posted[0].Body, "go.sum (依存の変更を要約できませんでした)") {
 		t.Errorf("posted = %+v", ff.posted)
+	}
+}
+
+func TestUnresolvedRequestsChanges(t *testing.T) {
+	ff := &fakeForge{heads: []string{"h1"}}
+	fr := &fakeRunner{result: runner.Result{Verdict: "approve", Summary: "s", Unresolved: []string{"a.go:3 nil"}}}
+	New(ff, fr, quiet(), prep.Options{}).Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	if len(ff.posted) != 1 || ff.posted[0].Event != forge.EventRequestChanges || !strings.Contains(ff.posted[0].Body, "### 未解消の指摘\n\n- a.go:3 nil\n") {
+		t.Errorf("posted = %+v", ff.posted)
+	}
+}
+
+func TestPassesPastReviews(t *testing.T) {
+	ff := &fakeForge{heads: []string{"h1"}, reviews: []forge.PastReview{{Body: "前"}}}
+	fr := approve()
+	p := New(ff, fr, quiet(), prep.Options{})
+	p.Reviewer = "reviewer"
+	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	if len(fr.got) != 1 || len(fr.got[0].Past) != 1 || fr.got[0].Past[0].Body != "前" || fr.got[0].Reviewer != "reviewer" {
+		t.Errorf("request = %+v", fr.got)
+	}
+}
+
+func TestListReviewsFailureDoesNotPost(t *testing.T) {
+	ff := &fakeForge{heads: []string{"h1"}, reviewsErr: errors.New("boom")}
+	fr := approve()
+	p := New(ff, fr, quiet(), prep.Options{})
+	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	if len(fr.got) != 0 || len(ff.posted) != 0 || p.isDone("d1") {
+		t.Errorf("ran %d, posted %+v", len(fr.got), ff.posted)
 	}
 }
