@@ -1,0 +1,71 @@
+package runner
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// agentConfigDirs はワークスペース直下にあると、agy が中の hooks や MCP のコマンドを
+// サンドボックスの外で実行するフォルダ。PR から持ち込めるので起動前に消す。
+// 2026-12-09 に実機で確かめた一覧。agy を更新したら live テストで確かめ直す。
+var agentConfigDirs = []string{".agents", ".agent", "_agents", "_agent"}
+
+// cleanWorkspace は PR が持ち込んだ agy の設定と、結果・終了のファイルを消す。
+// symlink はリンクだけが消えるので、.review が外を指していても、そこへは書かない。
+func cleanWorkspace(wt string) error {
+	for _, d := range append([]string{".review"}, agentConfigDirs...) {
+		if err := os.RemoveAll(filepath.Join(wt, d)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// agySettings はレビュー役の agy に渡す、そのセッションだけの設定を作る。
+//
+// コマンドはサンドボックス内だけで動かす。agentMode を既定の auto にすると、サンドボックスを外す実行が
+// agy の判断で通ることがある。読む道具はサンドボックスの外なので、秘密がある場所は拒否する。
+// 読めた中身はレビュー本文に書けば外に出るので、ホーム直下のドットで始まるものは全部拒否する
+// （トークンの置き場所はツールごとに違う）。~/projects には .env がある。
+// サンドボックス内のコマンドは ~/.cache の下と /tmp には書けるので、その 2 つも拒否する。
+// /proc は拒否するとサンドボックスが起動しない（指定しなくても確認が要る）。
+func agySettings(home string) ([]byte, error) {
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return nil, err
+	}
+	// まだなくても拒否するもの。作られると後で制限の外で実行されたり、秘密が置かれたりする。
+	names := []string{"projects", ".agents", ".bash_profile", ".bashrc", ".cache", ".claude", ".config", ".gemini", ".local", ".orca", ".profile", ".ssh"}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			names = append(names, e.Name())
+		}
+	}
+	slices.Sort(names)
+	deny := []string{"read_url(*)", "execute_url(*)", "mcp(*)", "read_file(/tmp)", "write_file(/tmp)"}
+	for _, n := range slices.Compact(names) {
+		p := filepath.Join(home, n)
+		deny = append(deny, "read_file("+p+")", "write_file("+p+")")
+	}
+	return json.Marshal(map[string]any{
+		"agentMode":             "accept-edits",
+		"toolPermission":        "proceed-in-sandbox",
+		"enableTerminalSandbox": true,
+		"permissions":           map[string]any{"deny": deny},
+	})
+}
+
+// agyCommand は Orca の端末で実行する行を作る。-p は確認が要る操作を待たずに拒否して終わる。
+// 終了はシェルが ExitFile に書くので、agy が起動できなくても分かる。
+func agyCommand(settingsPath, model, prompt string) string {
+	c := "agy --sandbox --mode accept-edits --settings " + shellQuote(settingsPath)
+	if model != "" {
+		c += " --model " + shellQuote(model)
+	}
+	return c + " -p " + shellQuote(prompt) + "; echo $? > " + ExitFile
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

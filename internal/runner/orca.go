@@ -10,17 +10,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"forgejo.kaji.fyi/kaji-dev/reviewbot/internal/forge"
 )
 
 // Orca は Orca のエージェントにレビューさせる。
 //
 // PR ごとに Orca の新しいワークスペースを PR の head で作り（Orca の画面ではそのリポジトリのプロジェクトに出る）、
-// エージェントを起動して結果ファイルを待つ。終わったら（失敗・キャンセルでも）ワークスペースを消す。
-// orchestration worker-start はまとめ役の端末が要るので、systemd からも呼べる worktree create と agent launch を使う。
+// その端末で権限を絞った agy を起動して結果ファイルを待つ。終わったら（失敗・キャンセルでも）ワークスペースを消す。
+// orca agent launch は権限の指定を渡せないので、terminal create でコマンドを実行する。
 type Orca struct {
 	Bin     string        // orca コマンド
-	Agent   string        // 例: "antigravity"
+	Home    string        // 拒否する場所を決めるホームディレクトリ
 	Model   string        // 空ならエージェントの既定のモデル
 	Timeout time.Duration // 1 件のレビューにかけてよい時間
 	Poll    time.Duration // 結果ファイルを見に行く間隔
@@ -32,8 +35,9 @@ type Orca struct {
 
 var _ Runner = (*Orca)(nil)
 
-func NewOrca(bin, agent, model string, timeout time.Duration, log *slog.Logger) *Orca {
-	return &Orca{Bin: bin, Agent: agent, Model: model, Timeout: timeout, Poll: 5 * time.Second, Log: log, run: runCmd}
+func NewOrca(bin, model string, timeout time.Duration, log *slog.Logger) *Orca {
+	home, _ := os.UserHomeDir() // 取れなければ Review がエラーにする
+	return &Orca{Bin: bin, Home: home, Model: model, Timeout: timeout, Poll: 5 * time.Second, Log: log, run: runCmd}
 }
 
 func runCmd(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
@@ -55,6 +59,9 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
 	pr := req.PR
+	if !filepath.IsAbs(o.Home) {
+		return Result{}, fmt.Errorf("home directory is unknown: %q", o.Home)
+	}
 
 	// Orca に登録したリポジトリは Forgejo と同じ名前にしておく。
 	repo := "name:" + pr.Ref.Repo
@@ -92,44 +99,52 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	wt := created.Result.Worktree.Path
 	defer o.remove(wt)
 
+	if err := cleanWorkspace(wt); err != nil {
+		return Result{}, err
+	}
+	req.Commits = o.commits(ctx, repoPath, pr)
 	if err := os.MkdirAll(filepath.Join(wt, ".review"), 0o755); err != nil {
 		return Result{}, err
 	}
 	if err := os.WriteFile(filepath.Join(wt, InputFile), []byte(Input(req)), 0o644); err != nil {
 		return Result{}, err
 	}
-	// PR に結果ファイルが入っていても、エージェントの結果と取り違えないよう消しておく
-	for _, f := range []string{ResultFile, ResultFile + ".tmp"} {
-		if err := os.Remove(filepath.Join(wt, f)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return Result{}, err
-		}
+	// 設定はレビュー役が書き換えられない場所に置く（~/.cache は拒否している）
+	cache := filepath.Join(o.Home, ".cache")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		return Result{}, err
 	}
-	launch := []string{"agent", "launch", "--agent", o.Agent, "--surface", "terminal", "--worktree", "path:" + wt, "--prompt", Prompt, "--json"}
-	if o.Model != "" {
-		launch = append(launch, "--model", o.Model)
+	settings, err := agySettings(o.Home)
+	if err != nil {
+		return Result{}, err
 	}
-	if _, err := o.run(ctx, "", o.Bin, launch...); err != nil {
+	sf, err := os.CreateTemp(cache, "reviewbot-agy-*.json")
+	if err != nil {
+		return Result{}, err
+	}
+	defer os.Remove(sf.Name())
+	_, werr := sf.Write(settings)
+	if err := errors.Join(werr, sf.Close()); err != nil {
+		return Result{}, err
+	}
+	if _, err := o.run(ctx, "", o.Bin, "terminal", "create", "--worktree", "path:"+wt, "--title", "review",
+		"--command", agyCommand(sf.Name(), o.Model, Prompt), "--json"); err != nil {
 		return Result{}, fmt.Errorf("launch agent: %w", err)
 	}
 	return o.wait(ctx, wt)
 }
 
-// stoppedPolls 回続けてエージェントが止まって見えたら、終わったとみなす（Poll が 5 秒なら約 30 秒）。
-const stoppedPolls = 6
-
 // wait は結果ファイルが現れるまで待つ。読めない JSON が続けて 2 回出たら諦める
 // （エージェントには tmp に書いてから mv するよう頼んでいるので、普通は書きかけを読まない）。
-// エージェントが動いた後に done になるか一覧から消え、結果がないままなら、タイムアウトを待たずに諦める。
-// 起動直後も done と出るので、working などか返答を一度見るまでは終了とみなさない。
-// shortcut: 一度も動かずに終わった起動失敗は起動中と区別できず、タイムアウトまで待つ。Orca が区別できる状態を出したら直す。
+// agy が終わって結果がなければ、タイムアウトを待たずに諦める。
 func (o *Orca) wait(ctx context.Context, wt string) (Result, error) {
 	path := filepath.Join(wt, ResultFile)
 	var lastErr error
-	ran, stopped := false, 0
 	t := time.NewTicker(o.Poll)
 	defer t.Stop()
 	for {
-		// 状態を見た後に結果ファイルを読むので、終了の直前に書かれた結果は取りこぼさない
+		// 終了を見た後に結果ファイルを読むので、終了の直前に書かれた結果は取りこぼさない
+		code, exitErr := os.ReadFile(filepath.Join(wt, ExitFile))
 		if data, err := os.ReadFile(path); err == nil {
 			r, err := ParseResult(data)
 			if err == nil {
@@ -143,8 +158,8 @@ func (o *Orca) wait(ctx context.Context, wt string) (Result, error) {
 			lastErr = err
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return Result{}, err
-		} else if stopped >= stoppedPolls {
-			return Result{}, errors.New("agent stopped without writing a result")
+		} else if exitErr == nil && len(code) > 0 { // 空ならシェルが書いている途中
+			return Result{}, fmt.Errorf("agent stopped without writing a result (exit %s)", bytes.TrimSpace(code))
 		}
 		select {
 		case <-ctx.Done():
@@ -154,48 +169,28 @@ func (o *Orca) wait(ctx context.Context, wt string) (Result, error) {
 			return Result{}, ctx.Err()
 		case <-t.C:
 		}
-		agents, err := o.agents(ctx, wt)
-		if err != nil {
-			o.Log.Warn("check review agent", "path", wt, "err", err)
-			stopped = 0
-			continue
-		}
-		idle := true
-		for _, a := range agents {
-			idle = idle && a.State == "done"
-			ran = ran || a.State != "done" || a.LastAssistantMessage != ""
-		}
-		if ran && idle {
-			stopped++
-		} else {
-			stopped = 0
-		}
 	}
 }
 
-type agentStatus struct {
-	State                string `json:"state"` // working, blocked, waiting, done
-	LastAssistantMessage string `json:"lastAssistantMessage"`
-}
+// maxCommitBytes を超えるコミット一覧は切る。
+const maxCommitBytes = 8 << 10
 
-// agents はワークスペースのエージェントの状態を返す。
-func (o *Orca) agents(ctx context.Context, wt string) ([]agentStatus, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // 固まっても結果ファイルを見に戻れるように
-	defer cancel()
-	out, err := o.run(ctx, "", o.Bin, "agent", "list", "--worktree", "path:"+wt, "--json")
+// commits はこの PR のコミット一覧を返す。レビュー役は git を使えないので、ここで取って渡す。
+// 取れなくてもレビューはできるので、失敗は警告にとどめる。
+func (o *Orca) commits(ctx context.Context, repoPath string, pr forge.PullRequest) string {
+	base := pr.MergeBase
+	if base == "" {
+		base = pr.BaseSHA
+	}
+	out, err := o.run(ctx, repoPath, "git", "log", "--max-count=50", "--format=- %h %s%n%b", base+".."+pr.HeadSHA, "--")
 	if err != nil {
-		return nil, err
+		o.Log.Warn("list commits", "pr", pr.Ref, "err", err)
+		return ""
 	}
-	var listed struct {
-		OK     bool `json:"ok"`
-		Result struct {
-			Agents []agentStatus `json:"agents"`
-		} `json:"result"`
+	if len(out) > maxCommitBytes {
+		return strings.ToValidUTF8(string(out[:maxCommitBytes]), "") + "\n（以下省略）\n"
 	}
-	if err := json.Unmarshal(out, &listed); err != nil || !listed.OK || listed.Result.Agents == nil {
-		return nil, fmt.Errorf("agent list: unexpected output: %s", out)
-	}
-	return listed.Result.Agents, nil
+	return string(out)
 }
 
 func (o *Orca) repoPath(ctx context.Context, repo string) (string, error) {

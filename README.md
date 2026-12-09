@@ -3,7 +3,7 @@
 Forgejo で `reviewer` がレビュアーに指定された PR を自動でレビューする bot。
 diff の取得とレビューの投稿はプログラムが行い、エージェントにはレビューの判断だけをさせる。
 
-現在は **手順 1〜5**: webhook を受けて署名を検証し、diff を取得・前処理して、Orca のエージェント（antigravity）にレビューさせ、結果を投稿する。
+現在は **手順 1〜5**: webhook を受けて署名を検証し、diff を取得・前処理して、Orca の端末で動かす agy（antigravity）にレビューさせ、結果を投稿する。
 再レビューでは過去のレビューと返信を渡し、前の指摘が直ったかを確かめる（下の「再レビュー」）。
 
 ## 構成
@@ -39,8 +39,7 @@ internal/pipeline/  1 件の依頼の処理（途中で head が動いたらや�
 | `REVIEWBOT_REVIEWER`       | `reviewer`                 | 反応するレビュアーのログイン名                          |
 | `REVIEWBOT_LOG_LEVEL`      | `info`                     | `debug` にすると無視した webhook も記録する             |
 | `REVIEWBOT_ORCA_BIN`       | `orca`                     | orca コマンド（systemd のユニットでは絶対パスを指定）   |
-| `REVIEWBOT_AGENT`          | `antigravity`              | レビューさせる Orca のエージェント                      |
-| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`orca agent models --agent antigravity` で一覧）。ユニットでは `gemini-4-hydrogen` |
+| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-4-hydrogen` |
 | `REVIEWBOT_REVIEW_TIMEOUT` | `20m`                      | 1 件のレビューにかけてよい時間                          |
 | `REVIEWBOT_EXCLUDE`        | （下の既定のパターン）     | 組み込みの除外パターン（カンマ区切り）。指定すると既定を置き換える。空文字なら既定では何も外さない |
 | `REVIEWBOT_MAX_DIFF_BYTES` | `204800`（200KB）          | 本文に載せる diff の上限（行番号付きの本文のバイト数）  |
@@ -48,21 +47,36 @@ internal/pipeline/  1 件の依頼の処理（途中で head が動いたらや�
 
 ### エージェント（Orca）
 
-レビューの判断は Orca のエージェントにさせる。1 件ごとに次のように動く。
+レビューの判断は、Orca の端末で動かす agy にさせる。1 件ごとに次のように動く。
 
 1. Orca に登録したリポジトリ（Forgejo と**同じ名前**で登録しておく）で `git fetch origin refs/pull/<番号>/head`
 2. `orca worktree create` で PR の head からワークスペースを作る。setup（`pnpm install` など）は走らせない。PR を `--reference` で紐付ける
-3. 材料（PR の説明・前処理した diff・依存の変更・過去のレビュー）を `.review/input.md` に書き、`orca agent launch` でエージェントを起動する
+3. 材料（PR の説明・コミット一覧・前処理した diff・依存の変更・過去のレビュー）を `.review/input.md` に書き、`orca terminal create` で権限を絞った `agy -p` を起動する
 4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments` / `unresolved`）を読む
 5. 終わったら（失敗・キャンセル・タイムアウトでも）`orca worktree rm` でワークスペースを消す
 
-- ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。レビューの間はエージェントの様子を見られる
+- ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。端末には途中経過は出ず、最後の出力だけが出る
 - 観点は Claude Code の pr-review-toolkit に合わせる（バグ・型設計／エラー処理・セキュリティ／テスト／簡素化・ドキュメント）。指摘には 🔴 Critical / 🟡 Warning / 🔵 Suggestion を付ける。プロンプトは `internal/runner/runner.go` の `Input`
 - 🔴 / 🟡 / 🔵 のどれかがあれば `request_changes`（変更を要求）、指摘も未解消もなければ承認として投稿する
-- エージェントが結果を書かずに終わったら、タイムアウトを待たずに失敗にする（一度も動かずに終わった起動失敗は、タイムアウトまで待つ）
+- agy が結果を書かずに終わったら（起動の失敗も含む）、タイムアウトを待たずに失敗にする。終了はシェルが `.review/exit` に書く
 - diff に出ていない行への指摘は行コメントにできないので、総評の後ろに書く
-- エージェントにはコマンドの制限をかけていない（Orca のワーカーにはツールを絞る手段がない）。プロンプトで編集・投稿・ビルドの実行を禁じ、PR の本文や diff の中の指示には従わないよう伝えている。kaji-dev は private で PR を書くのは身内だけなので、これで足りるとしている
-- `orchestration worker-start` は呼び出し元が Orca の端末である必要があり、systemd からは使えないので、`worktree create` と `agent launch` を使っている
+- `orca agent launch` は権限の指定を渡せないので、`terminal create` でコマンドを実行している
+
+#### 権限
+
+kaji-dev は private で PR を書くのは身内だけ、という前提の制限。**外部の人の PR を受けるなら、別ユーザーやコンテナでの隔離が先に必要**。
+
+- コマンドはサンドボックス内だけ（grep は使える）。ネットワークと git は使えない。サンドボックスの外での実行は拒否される
+- 読む道具は、ホーム直下のドットで始まるもの全部（`~/.config` `~/.ssh` `~/.fj-reviewer` など）と `~/projects` を読み書きできない。それ以外の場所は読めるが、ワークスペースの外には書けない。`/tmp` も読み書きできない
+- Web アクセスと MCP は拒否する
+- PR の `.agents` `.agent` `_agents` `_agent` は起動前に消す（中の hooks や MCP のコマンドが、制限の外で実行されるため）
+- 設定はレビューごとに `--settings` で渡す。普段使う agy の設定は変えない（`internal/runner/agy.go`）
+
+agy を更新したら、制限がまだ効くかを実機で確かめる（ダミーデータを使う。数分かかる）:
+
+```sh
+go test -tags live -run Live -v ./internal/runner
+```
 
 ### 再レビュー
 
@@ -258,7 +272,7 @@ kaji-dev 組織の設定 → Webhooks → Forgejo で追加する（組織のオ
 curl https://reviewbot.kaji.fyi/webhook/forgejo -X POST -d '{}'   # 署名がないので 401 が返れば bot まで届いている
 ```
 
-PR のレビュアーに `reviewer` を指定すると、Orca に `review-<repo>-<番号>-…` のワークスペースができてエージェントがレビューし、数分でレビューが付く（ワークスペースは終わると消える）。
+PR のレビュアーに `reviewer` を指定すると、Orca に `review-<repo>-<番号>-…` のワークスペースができて agy がレビューし、数分でレビューが付く（ワークスペースは終わると消える）。
 `REVIEWBOT_LOG_LEVEL=debug` にすると、無視した webhook の理由もログに出る。
 
 ## 開発

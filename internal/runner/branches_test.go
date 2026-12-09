@@ -26,7 +26,7 @@ func TestOrcaReviewCleansUpWhenLaunchFails(t *testing.T) {
 	launchErr := errors.New("launch failed")
 	o.run = func(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
 		out, err := f.run(ctx, dir, name, args...)
-		if args[0] == "agent" && args[1] == "launch" {
+		if args[0] == "terminal" && args[1] == "create" {
 			return nil, launchErr
 		}
 		return out, err
@@ -34,7 +34,7 @@ func TestOrcaReviewCleansUpWhenLaunchFails(t *testing.T) {
 	if _, err := o.Review(context.Background(), req); !errors.Is(err, launchErr) {
 		t.Errorf("err = %v", err)
 	}
-	if !strings.HasSuffix(f.called(), "orca agent launch\norca worktree rm") {
+	if !strings.HasSuffix(f.called(), "orca terminal create\norca worktree rm") {
 		t.Errorf("calls = %s", f.called())
 	}
 }

@@ -7,7 +7,7 @@ Documentation=https://forgejo.kaji.fyi/kaji-dev/reviewbot
 [Service]
 ExecStart=%h/.local/bin/reviewbot
 EnvironmentFile=%h/.config/reviewbot/env
-# レビューは Orca のエージェントに頼む（orca CLI は PATH に入っていない）
+# レビューは Orca の端末で agy を動かす（orca CLI は PATH に入っていない）
 Environment=REVIEWBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
 Environment=REVIEWBOT_MODEL=gemini-4-hydrogen
 Restart=on-failure

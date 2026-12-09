@@ -31,7 +31,6 @@ type config struct {
 	LogLevel      slog.Level
 	Prep          prep.Options
 	OrcaBin       string
-	Agent         string
 	Model         string
 	ReviewTimeout time.Duration
 }
@@ -44,7 +43,6 @@ func loadConfig() (config, error) {
 		WebhookSecret: os.Getenv("REVIEWBOT_WEBHOOK_SECRET"),
 		Reviewer:      getenv("REVIEWBOT_REVIEWER", "reviewer"),
 		OrcaBin:       getenv("REVIEWBOT_ORCA_BIN", "orca"),
-		Agent:         getenv("REVIEWBOT_AGENT", "antigravity"),
 		Model:         os.Getenv("REVIEWBOT_MODEL"),
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(getenv("REVIEWBOT_LOG_LEVEL", "info"))); err != nil {
@@ -127,7 +125,7 @@ func run() error {
 	defer stop()
 
 	fc := forge.NewForgejo(cfg.ForgejoURL, cfg.ForgejoToken, &http.Client{Timeout: 60 * time.Second})
-	pl := pipeline.New(fc, runner.NewOrca(cfg.OrcaBin, cfg.Agent, cfg.Model, cfg.ReviewTimeout, log), log, cfg.Prep)
+	pl := pipeline.New(fc, runner.NewOrca(cfg.OrcaBin, cfg.Model, cfg.ReviewTimeout, log), log, cfg.Prep)
 	pl.Reviewer = cfg.Reviewer
 	q := queue.New()
 	queueDone := make(chan struct{})
@@ -160,7 +158,7 @@ func run() error {
 	go func() {
 		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "reviewer", cfg.Reviewer,
 			"exclude", excludeForLog(cfg.Prep.Exclude), "max_diff_bytes", cfg.Prep.MaxBytes, "max_files", cfg.Prep.MaxFiles,
-			"agent", cfg.Agent, "model", cfg.Model, "review_timeout", cfg.ReviewTimeout)
+			"model", cfg.Model, "review_timeout", cfg.ReviewTimeout)
 		errc <- srv.ListenAndServe()
 	}()
 
