@@ -117,13 +117,13 @@ Claude Code の pr-review-toolkit と同じく、次の 4 つの観点で順に 
 
 `+"```json"+`
 {
-  "verdict": "approve | comment | request_changes",
+  "verdict": "approve | request_changes",
   "summary": "総評（Markdown、日本語）",
   "comments": [{"path": "diff のファイルパス", "line": 新ファイル側の行番号, "body": "指摘（Markdown、日本語）"}]
 }
 `+"```"+`
 
-- verdict: 🔴 Critical があれば request_changes、🟡 / 🔵 だけなら comment、指摘がなければ approve
+- verdict: 指摘が 1 つでもあれば（🔵 だけでも）request_changes、指摘がなければ（LGTM）approve
 - summary: 全体の評価と、重さごとの指摘の要約（Critical / Warning / Suggestion の見出しで、ない重さは省く）。良かった点も短く書く
 - comments の line は diff の左端の行番号（新ファイル側）。diff に出ている行（追加行と前後の行）にだけ付けられる
 - 指摘がなければ comments は空の配列

@@ -209,13 +209,12 @@ const (
 )
 
 // EventFor は判定を投稿の種類に変える。
-// COMMENT だと Forgejo でレビュー依頼が完了扱いにならないので、request_changes 以外は承認にする
-// （軽い指摘は行コメントとして付けたまま承認する）。
+// COMMENT だと Forgejo でレビュー依頼が完了扱いにならないので、approve（LGTM）以外は変更を要求する。
 func EventFor(v Verdict) forge.ReviewEvent {
-	if v == VerdictRequestChanges {
-		return forge.EventRequestChanges
+	if v == VerdictApprove {
+		return forge.EventApprove
 	}
-	return forge.EventApprove
+	return forge.EventRequestChanges
 }
 
 // buildReview はエージェントの結果を投稿の形にする。
@@ -223,6 +222,9 @@ func EventFor(v Verdict) forge.ReviewEvent {
 // 載せなかったファイルと依存の変更は、人にも見えるよう折りたたんで付ける。
 func buildReview(pr forge.PullRequest, prepared prep.Prepared, res runner.Result, valid map[string]map[int]bool) forge.Review {
 	r := forge.Review{CommitID: pr.HeadSHA, Event: EventFor(Verdict(res.Verdict))}
+	if len(res.Comments) > 0 {
+		r.Event = forge.EventRequestChanges // 指摘があれば verdict が approve でも LGTM ではない
+	}
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(res.Summary))
 	b.WriteString("\n")
