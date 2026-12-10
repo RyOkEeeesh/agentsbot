@@ -1,0 +1,212 @@
+package fix
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
+)
+
+// Forge は修正に使う forge の操作。
+type Forge interface {
+	GetPullRequest(ctx context.Context, ref forge.PRRef) (forge.PullRequest, error)
+	ListReviews(ctx context.Context, ref forge.PRRef) ([]forge.PastReview, error)
+	CreateComment(ctx context.Context, ref forge.PRRef, body string) error
+	Unassign(ctx context.Context, ref forge.PRRef, login string) error
+	ListComments(ctx context.Context, ref forge.PRRef) ([]forge.Comment, error)
+	RequestReview(ctx context.Context, ref forge.PRRef, login string) error
+}
+
+// maxAutoRounds は、reviewer の変更要求で自動に直す回数の上限（1 つの PR につき）。
+const maxAutoRounds = 3
+
+// autoMark は自動で直したときのコメントに付ける目印。数えて回数の上限を決める。
+const autoMark = "<!-- fixbot:auto -->"
+
+// Agent はワークスペースで修正させ、commit まで済ませる。
+type Agent interface {
+	Fix(ctx context.Context, pr forge.PullRequest, input string) (Change, error)
+}
+
+// Pusher は commit を PR の head ブランチに push する。
+type Pusher interface {
+	Push(ctx context.Context, gitDir string, pr forge.PullRequest, sha string) error
+}
+
+type Pipeline struct {
+	Forge  Forge
+	Agent  Agent
+	Pusher Pusher
+	Fixer  string // bot のログイン名
+	// Reviewer はレビュー bot のログイン名。自動で直して push したら、再レビューを依頼する。
+	Reviewer string
+	Log      *slog.Logger
+}
+
+// Handle は queue から呼ばれる。担当者の追加か reviewer の変更要求（ev.Auto）で動き、どう終わっても結果をコメントし、
+// 担当なら外す。自動のときは push できたら再レビューを依頼する。
+func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
+	log := p.Log.With("pr", ev.Ref, "delivery", ev.Delivery, "auto", ev.Auto)
+	// 停止で待機中のまま呼ばれたときも、担当を残さないよう PR は止まっていない ctx で取る
+	getCtx, getCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	pr, err := p.Forge.GetPullRequest(getCtx, ev.Ref)
+	getCancel()
+	if err != nil {
+		log.Error("get pull request", "err", err)
+		return
+	}
+	isAssigned := assigned(pr.Assignees, p.Fixer)
+	// 再送や、外した後に届いた通知では何もしない
+	if !ev.Auto && !isAssigned {
+		log.Info("skip: fixer is not assigned")
+		return
+	}
+
+	var msg string
+	pushed := false
+	if ev.Auto {
+		n, err := p.autoRounds(ctx, pr.Ref)
+		switch {
+		case err != nil:
+			msg = p.failed(ctx, log, "これまでの自動の修正の回数を数えられませんでした", err)
+		case n >= maxAutoRounds:
+			msg = fmt.Sprintf("自動の修正が %d 回に達したので、ここからは人に任せます。続けるなら担当者に %s を追加してください。", maxAutoRounds, p.Fixer)
+		default:
+			msg, pushed = p.run(ctx, pr, log)
+			if pushed {
+				msg += "\n" + p.Reviewer + " に再レビューを依頼します。\n"
+			}
+			msg += "\n" + autoMark + "\n"
+		}
+	} else {
+		msg, pushed = p.run(ctx, pr, log)
+		if pushed {
+			msg += "\n再レビューは必要なら依頼してください。\n"
+		}
+	}
+
+	// 停止で ctx が切れていても、担当を残さないよう最後まで行う
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	if err := p.Forge.CreateComment(ctx, pr.Ref, msg); err != nil {
+		log.Error("comment", "err", err)
+	}
+	if isAssigned {
+		if err := p.Forge.Unassign(ctx, pr.Ref, p.Fixer); err != nil {
+			log.Error("unassign", "err", err)
+		}
+	}
+	if ev.Auto && pushed {
+		if err := p.Forge.RequestReview(ctx, pr.Ref, p.Reviewer); err != nil {
+			log.Error("request review", "err", err)
+		}
+	}
+}
+
+// autoRounds は、これまでに自動で直そうとした回数（fixer が目印付きで付けたコメントの数）を返す。
+func (p *Pipeline) autoRounds(ctx context.Context, ref forge.PRRef) (int, error) {
+	comments, err := p.Forge.ListComments(ctx, ref)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, c := range comments {
+		if strings.EqualFold(c.Author, p.Fixer) && strings.Contains(c.Body, autoMark) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// run は修正して push し、PR に書くコメントと push したかを返す。
+func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logger) (string, bool) {
+	switch {
+	case pr.State != "open" || pr.Draft:
+		return "PR が open でないか draft なので、直しません。", false
+	case pr.HeadRepo == "" || pr.HeadRepo != pr.BaseRepo:
+		return "fork からの PR は直しません。", false
+	case pr.HeadBranch == pr.DefaultBranch:
+		return fmt.Sprintf("head ブランチが default ブランチ（%s）なので、直しません。", pr.DefaultBranch), false
+	}
+	past, err := p.Forge.ListReviews(ctx, pr.Ref)
+	if err != nil {
+		return p.failed(ctx, log, "過去のレビューを取れませんでした", err), false
+	}
+	pending := Pending(past)
+	if len(pending) == 0 {
+		return "直す指摘がありません（未解消の行コメントも、変更要求の本文もありません）。", false
+	}
+
+	log.Info("fix started", "head", pr.HeadSHA, "reviews", len(pending))
+	change, err := p.Agent.Fix(ctx, pr, Input(pr, pending))
+	var refusal Refusal
+	if errors.As(err, &refusal) {
+		return refusal.Reason, false
+	}
+	if err != nil {
+		return p.failed(ctx, log, "修正に失敗しました", err), false
+	}
+	if change.Commit == "" {
+		return "変更がありません。\n" + report(change.Result), false
+	}
+	if bad := Forbidden(change.Files); len(bad) > 0 {
+		return "次のファイルを変更したので、push しませんでした。\n\n- `" + strings.Join(bad, "`\n- `") + "`\n" + report(change.Result), false
+	}
+
+	// 人の push を優先する。確認と push の間に動いても、force しないので git が拒否する。
+	latest, err := p.Forge.GetPullRequest(ctx, pr.Ref)
+	if err != nil {
+		return p.failed(ctx, log, "push の前の確認に失敗しました", err), false
+	}
+	if latest.HeadSHA != pr.HeadSHA {
+		return fmt.Sprintf("修正の間に head が %.8s から %.8s に動いたので、push しませんでした。もう一度担当者に追加すればやり直せます。", pr.HeadSHA, latest.HeadSHA), false
+	}
+	if latest.State != "open" || latest.Draft {
+		return "修正の間に PR が閉じられたか draft になったので、push しませんでした。", false
+	}
+	if err := p.Pusher.Push(ctx, change.GitDir, pr, change.Commit); err != nil {
+		return p.failed(ctx, log, "push に失敗しました", err), false
+	}
+	log.Info("fix pushed", "commit", change.Commit, "files", len(change.Files))
+	return fmt.Sprintf("%s に push しました（%.8s）。\n%s", pr.HeadBranch, change.Commit, report(change.Result)), true
+}
+
+func (p *Pipeline) failed(ctx context.Context, log *slog.Logger, what string, err error) string {
+	if ctx.Err() != nil {
+		log.Info("fix canceled", "err", err)
+		return "中断しました。もう一度担当者に追加すればやり直せます。"
+	}
+	log.Error(what, "err", err)
+	return fmt.Sprintf("%s。\n\n```\n%s\n```", what, err)
+}
+
+func report(r Result) string {
+	var b strings.Builder
+	if len(r.Fixed) > 0 {
+		b.WriteString("\n### 直したもの\n\n")
+		for _, f := range r.Fixed {
+			b.WriteString("- " + f + "\n")
+		}
+	}
+	if len(r.Skipped) > 0 {
+		b.WriteString("\n### 直さなかったもの\n\n")
+		for _, s := range r.Skipped {
+			b.WriteString("- " + s.Item + ": " + s.Reason + "\n")
+		}
+	}
+	return b.String()
+}
+
+func assigned(assignees []string, login string) bool {
+	for _, a := range assignees {
+		if strings.EqualFold(a, login) {
+			return true
+		}
+	}
+	return false
+}

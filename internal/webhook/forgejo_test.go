@@ -62,10 +62,10 @@ func TestParseForgejoIgnored(t *testing.T) {
 func TestForgejoHandler(t *testing.T) {
 	var got []Event
 	h := &ForgejoHandler{
-		Secret:   []byte("s3cret"),
-		Reviewer: "reviewer",
-		Enqueue:  func(e Event) { got = append(got, e) },
-		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Secret:  []byte("s3cret"),
+		Parse:   func(h string, b []byte) (Event, error) { return ParseForgejo(h, b, "reviewer") },
+		Enqueue: func(e Event) { got = append(got, e) },
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
 	send := func(sig string) int {

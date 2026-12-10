@@ -149,8 +149,8 @@ Claude Code の pr-review-toolkit と同じく、次の 4 つの観点で順に 
 - 作成者: %s
 
 `, pr.HeadSHA, ResultFile, ResultFile, ResultFile, pr.Title, pr.Author)
-	past := pastReviews(req.Past)
-	fence := fenceFor(pr.Body, req.Commits, req.Prepared.Deps, req.Prepared.Text, past)
+	past := PastReviews(req.Past)
+	fence := FenceFor(pr.Body, req.Commits, req.Prepared.Deps, req.Prepared.Text, past)
 	b.WriteString("本文:\n\n" + fence + "\n")
 	b.WriteString(pr.Body)
 	b.WriteString("\n" + fence + "\n")
@@ -200,8 +200,8 @@ bot の前の指摘（行コメント、総評、「未解消の指摘」の一�
 未解消は comments に出し直さず、unresolved に入れる。解消・取り下げ・保留は、理由と一緒に summary に書く。
 `
 
-// pastReviews は過去のレビューを古い順の本文にする。上限を超える分は古いものから落とす。
-func pastReviews(past []forge.PastReview) string {
+// PastReviews は過去のレビューを古い順の本文にする。上限を超える分は古いものから落とす。
+func PastReviews(past []forge.PastReview) string {
 	var blocks []string
 	size := 0
 	for i := len(past) - 1; i >= 0; i-- {
@@ -236,8 +236,8 @@ func pastReviews(past []forge.PastReview) string {
 	return strings.Join(blocks, "")
 }
 
-// fenceFor は中身で閉じないように、一番長いバッククォートの並びより 1 つ長い囲み（最短 4 つ）を返す。
-func fenceFor(parts ...string) string {
+// FenceFor は中身で閉じないように、一番長いバッククォートの並びより 1 つ長い囲み（最短 4 つ）を返す。
+func FenceFor(parts ...string) string {
 	longest := 3
 	for _, s := range parts {
 		run := 0

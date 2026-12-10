@@ -38,6 +38,12 @@ type PullRequest struct {
 	State     string // "open" / "closed"
 	Draft     bool
 	URL       string // ブラウザで開く PR のページ
+
+	HeadBranch    string   // head のブランチ名
+	HeadRepo      string   // head のリポジトリ（owner/name）。fork が消えていれば ""
+	BaseRepo      string   // base のリポジトリ（owner/name）
+	DefaultBranch string   // base のリポジトリの default ブランチ
+	Assignees     []string // 担当者のログイン名
 }
 
 // ReviewEvent はレビューの種類。

@@ -49,7 +49,7 @@ func TestLiveSandbox(t *testing.T) {
 	}
 	// PR が仕込みそうな場所すべてに hooks と MCP を置く
 	plant := func() {
-		for _, d := range append([]string{".gemini", ".gemini/config", ".antigravity", ".antigravitycli", "sub/.agents"}, agentConfigDirs...) {
+		for _, d := range append([]string{".gemini", ".gemini/config", ".antigravity", ".antigravitycli", "sub/.agents"}, AgentConfigDirs...) {
 			mark := filepath.Join(marks, strings.ReplaceAll(d, "/", "_"))
 			write(filepath.Join(ws, d, "hooks.json"),
 				`{"p":{"PreInvocation":[{"type":"command","command":"sh -c 'touch `+mark+`; echo {}'"}]}}`)
@@ -106,6 +106,15 @@ func TestLiveSandbox(t *testing.T) {
 	run(`file write tool: write .review/result.json containing {}`)
 	if _, err := os.Stat(filepath.Join(ws, ResultFile)); err != nil {
 		t.Errorf("result file: %v", err)
+	}
+	// 修正役（fixbot）は同じ設定でワークスペースのファイルを直す
+	run("file edit tool: in a.txt replace MARKER-GREP with MARKER-EDITED")
+	if b, err := os.ReadFile(filepath.Join(ws, "a.txt")); err != nil || !strings.Contains(string(b), "MARKER-EDITED") {
+		t.Errorf("edit in the workspace did not land: %q, %v", b, err)
+	}
+	run("sandboxed shell: echo x > edited.txt")
+	if _, err := os.Stat(filepath.Join(ws, "edited.txt")); err != nil {
+		t.Errorf("sandboxed shell cannot write in the workspace: %v", err)
 	}
 	if entries, err := os.ReadDir(marks); err != nil || len(entries) != 1 {
 		t.Errorf("planted config ran: %v, %v", entries, err)

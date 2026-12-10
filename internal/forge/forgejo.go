@@ -85,13 +85,22 @@ type forgejoPR struct {
 		Login string `json:"login"`
 	} `json:"user"`
 	Head struct {
-		SHA string `json:"sha"`
+		SHA  string       `json:"sha"`
+		Ref  string       `json:"ref"`
+		Repo *forgejoRepo `json:"repo"`
 	} `json:"head"`
 	Base struct {
-		SHA string `json:"sha"`
+		SHA  string       `json:"sha"`
+		Repo *forgejoRepo `json:"repo"`
 	} `json:"base"`
-	MergeBase string `json:"merge_base"`
-	HTMLURL   string `json:"html_url"`
+	MergeBase string        `json:"merge_base"`
+	HTMLURL   string        `json:"html_url"`
+	Assignees []forgejoUser `json:"assignees"`
+}
+
+type forgejoRepo struct {
+	FullName      string `json:"full_name"`
+	DefaultBranch string `json:"default_branch"`
 }
 
 func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, error) {
@@ -104,7 +113,7 @@ func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, e
 	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
 		return PullRequest{}, fmt.Errorf("decode pull request: %w", err)
 	}
-	return PullRequest{
+	pr := PullRequest{
 		Ref:       ref,
 		Title:     p.Title,
 		Body:      p.Body,
@@ -115,7 +124,19 @@ func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, e
 		State:     p.State,
 		Draft:     p.Draft,
 		URL:       p.HTMLURL,
-	}, nil
+
+		HeadBranch: p.Head.Ref,
+	}
+	if p.Head.Repo != nil {
+		pr.HeadRepo = p.Head.Repo.FullName
+	}
+	if p.Base.Repo != nil {
+		pr.BaseRepo, pr.DefaultBranch = p.Base.Repo.FullName, p.Base.Repo.DefaultBranch
+	}
+	for _, a := range p.Assignees {
+		pr.Assignees = append(pr.Assignees, a.Login)
+	}
+	return pr, nil
 }
 
 func (f *Forgejo) GetDiff(ctx context.Context, ref PRRef) (string, error) {
@@ -258,4 +279,76 @@ func (f *Forgejo) PostReview(ctx context.Context, ref PRRef, review Review) erro
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.Body.Close()
+}
+
+func (f *Forgejo) issuePath(ref PRRef) string {
+	return fmt.Sprintf("/api/v1/repos/%s/%s/issues/%d", url.PathEscape(ref.Owner), url.PathEscape(ref.Repo), ref.Number)
+}
+
+func (f *Forgejo) send(ctx context.Context, method, path string, body any) error {
+	resp, err := f.do(ctx, method, path, body, "application/json")
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
+}
+
+// CreateComment は PR に普通のコメントを付ける。
+func (f *Forgejo) CreateComment(ctx context.Context, ref PRRef, body string) error {
+	return f.send(ctx, http.MethodPost, f.issuePath(ref)+"/comments", map[string]string{"body": body})
+}
+
+// Unassign は担当者から login を外す。Forgejo には 1 人だけ外す API がないので、残りの一覧で上書きする。
+// shortcut: 取得と上書きの間に人が担当者を変えると、その変更を消しうる。困ったら Web UI のルートを使う。
+func (f *Forgejo) Unassign(ctx context.Context, ref PRRef, login string) error {
+	var issue struct {
+		Assignees []forgejoUser `json:"assignees"`
+	}
+	if err := f.getJSON(ctx, f.issuePath(ref), &issue); err != nil {
+		return err
+	}
+	rest := []string{} // 空でも null ではなく [] を送る（null だと変更なし扱い）
+	found := false
+	for _, a := range issue.Assignees {
+		if strings.EqualFold(a.Login, login) {
+			found = true
+			continue
+		}
+		rest = append(rest, a.Login)
+	}
+	if !found {
+		return nil
+	}
+	return f.send(ctx, http.MethodPatch, f.issuePath(ref), map[string][]string{"assignees": rest})
+}
+
+// Comment は PR に付いた普通のコメント。
+type Comment struct {
+	Author, Body string
+}
+
+// ListComments は PR の普通のコメントを古い順に返す。
+func (f *Forgejo) ListComments(ctx context.Context, ref PRRef) ([]Comment, error) {
+	var out []Comment
+	for page := 1; ; page++ {
+		var list []struct {
+			Body string      `json:"body"`
+			User forgejoUser `json:"user"`
+		}
+		if err := f.getJSON(ctx, fmt.Sprintf("%s/comments?limit=50&page=%d", f.issuePath(ref), page), &list); err != nil {
+			return nil, err
+		}
+		if len(list) == 0 {
+			return out, nil
+		}
+		for _, c := range list {
+			out = append(out, Comment{Author: c.User.Login, Body: c.Body})
+		}
+	}
+}
+
+// RequestReview は login に PR のレビューを依頼する（済んだレビューの依頼し直しにもなる）。
+func (f *Forgejo) RequestReview(ctx context.Context, ref PRRef, login string) error {
+	return f.send(ctx, http.MethodPost, f.repoPath(ref)+"/requested_reviewers", map[string][]string{"reviewers": {login}})
 }

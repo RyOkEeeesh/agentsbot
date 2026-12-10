@@ -71,3 +71,67 @@ func TestQueueCancelsRunningJobOfSameKey(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueNoCancelKeepsRunningJob(t *testing.T) {
+	q := New()
+	q.NoCancel = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	started, release := make(chan struct{}), make(chan struct{})
+	firstErr := make(chan error, 1)
+	secondRan := make(chan struct{})
+	q.Submit("a", func(jc context.Context) {
+		close(started)
+		<-release
+		firstErr <- jc.Err()
+	})
+	go q.Run(ctx)
+	<-started
+	q.Submit("a", func(context.Context) { close(secondRan) })
+
+	select {
+	case <-secondRan:
+		t.Fatal("second job ran while the first was running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-firstErr; err != nil {
+		t.Errorf("running job was canceled: %v", err)
+	}
+	select {
+	case <-secondRan:
+	case <-time.After(time.Second):
+		t.Fatal("second job did not run")
+	}
+}
+
+// 停止したとき、待機中のジョブは止まった ctx で 1 度だけ呼ばれる（片付けのため）。
+func TestQueueRunPendingOnStop(t *testing.T) {
+	q := New()
+	q.RunPendingOnStop = true
+	ctx, cancel := context.WithCancel(context.Background())
+
+	started := make(chan struct{})
+	var gotErr error
+	q.Submit("a", func(jc context.Context) {
+		close(started)
+		<-jc.Done()
+	})
+	q.Submit("b", func(jc context.Context) { gotErr = jc.Err() })
+	done := make(chan struct{})
+	go func() {
+		q.Run(ctx)
+		close(done)
+	}()
+	<-started
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return")
+	}
+	if gotErr == nil {
+		t.Error("pending job b was not called with a stopped context")
+	}
+}

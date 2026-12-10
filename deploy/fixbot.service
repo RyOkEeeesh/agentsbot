@@ -1,0 +1,22 @@
+# fixbot をユーザーサービスとして常駐させる（README の「fixbot」を参照）。
+# 置き場所: ~/.config/systemd/user/fixbot.service
+[Unit]
+Description=fixbot (Forgejo PR fix bot)
+Documentation=https://forgejo.kaji.fyi/kaji-dev/agentsbot
+
+[Service]
+ExecStart=%h/.local/bin/fixbot
+EnvironmentFile=%h/.config/fixbot/env
+# 修正は Orca の端末で Claude Code を動かす（orca CLI は PATH に入っていない）
+Environment=FIXBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
+Environment=FIXBOT_CLAUDE_BIN=%h/.local/bin/claude
+Environment=FIXBOT_MODEL=sonnet
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:%h/.local/state/fixbot/fixbot.log
+StandardError=append:%h/.local/state/fixbot/fixbot.log
+# SIGTERM で実行中の修正を止め、待機中の分も含めてコメント・担当者の解除・ワークスペースの片付けまで待つ
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

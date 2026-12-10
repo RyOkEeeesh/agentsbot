@@ -12,6 +12,11 @@ import (
 type Job func(ctx context.Context)
 
 type Queue struct {
+	// NoCancel が true なら、同じキーの依頼が来ても実行中のジョブは止めず、終わってから次を走らせる。
+	NoCancel bool
+	// RunPendingOnStop が true なら、ctx が終わったとき待機中のジョブを終わった ctx で 1 度ずつ呼ぶ（片付けのため）。
+	RunPendingOnStop bool
+
 	mu      sync.Mutex
 	pending map[string]Job
 	order   []string
@@ -31,7 +36,7 @@ func (q *Queue) Submit(key string, job Job) {
 		q.order = append(q.order, key)
 	}
 	q.pending[key] = job
-	if q.running == key && q.cancel != nil {
+	if !q.NoCancel && q.running == key && q.cancel != nil {
 		q.cancel()
 	}
 	q.mu.Unlock()
@@ -49,6 +54,7 @@ func (q *Queue) Run(ctx context.Context) {
 		if !ok {
 			select {
 			case <-ctx.Done():
+				q.stop(ctx)
 				return
 			case <-q.wake:
 				continue
@@ -68,8 +74,22 @@ func (q *Queue) Run(ctx context.Context) {
 		cancel()
 
 		if ctx.Err() != nil {
+			q.stop(ctx)
 			return
 		}
+	}
+}
+
+func (q *Queue) stop(ctx context.Context) {
+	if !q.RunPendingOnStop {
+		return
+	}
+	for {
+		_, job, ok := q.next()
+		if !ok {
+			return
+		}
+		job(ctx)
 	}
 }
 

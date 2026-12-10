@@ -136,9 +136,11 @@ func run() error {
 
 	mux := http.NewServeMux()
 	mux.Handle("POST /webhook/forgejo", &webhook.ForgejoHandler{
-		Secret:   []byte(cfg.WebhookSecret),
-		Reviewer: cfg.Reviewer,
-		Log:      log,
+		Secret: []byte(cfg.WebhookSecret),
+		Parse: func(h string, b []byte) (webhook.Event, error) {
+			return webhook.ParseForgejo(h, b, cfg.Reviewer)
+		},
+		Log: log,
 		Enqueue: func(ev webhook.Event) {
 			q.Submit(ev.Ref.Key(), func(ctx context.Context) { pl.Handle(ctx, ev) })
 		},

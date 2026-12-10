@@ -24,6 +24,8 @@ type Event struct {
 	Delivery string
 	Ref      forge.PRRef
 	HeadSHA  string
+	// Auto は、人の合図（担当者の追加）ではなく reviewer の変更要求で自動に起きたこと。
+	Auto bool
 }
 
 // ErrIgnored は検証は通ったが、レビュー対象ではないイベント。
@@ -54,7 +56,16 @@ type forgejoPayload struct {
 		Head  struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
+		Assignees []struct {
+			Login string `json:"login"`
+		} `json:"assignees"`
+		User struct {
+			Login string `json:"login"`
+		} `json:"user"`
 	} `json:"pull_request"`
+	Sender struct {
+		Login string `json:"login"`
+	} `json:"sender"`
 	Repository struct {
 		Name  string `json:"name"`
 		Owner struct {
@@ -81,6 +92,49 @@ func ParseForgejo(eventHeader string, body []byte, reviewer string) (Event, erro
 	if p.RequestedReviewer == nil || !strings.EqualFold(p.RequestedReviewer.Login, reviewer) {
 		return Event{}, ErrIgnored{Reason: "requested reviewer is not " + reviewer}
 	}
+	return openPR(p)
+}
+
+// ParseForgejoFix は修正 bot が受けるイベントを Event に変換する。対象外なら ErrIgnored を返す。
+//
+//   - PR の担当者に fixer が足された（X-Forgejo-Event: pull_request、action が assigned）。本文からは誰が足されたかが
+//     分からないので、今の担当者に fixer がいるかで見る（別の人が足されたときにも通る。そのときの扱いは受ける側で決める）
+//   - fixer が作った PR に reviewer が変更要求を付けた（X-Forgejo-Event: pull_request_rejected）。Auto が true になる
+func ParseForgejoFix(eventHeader string, body []byte, fixer, reviewer string) (Event, error) {
+	if eventHeader != "pull_request" && eventHeader != "pull_request_rejected" {
+		return Event{}, ErrIgnored{Reason: "event " + eventHeader}
+	}
+	var p forgejoPayload
+	if err := json.Unmarshal(body, &p); err != nil {
+		return Event{}, fmt.Errorf("decode payload: %w", err)
+	}
+	if p.PullRequest == nil {
+		return Event{}, errors.New("payload has no pull_request")
+	}
+	if eventHeader == "pull_request_rejected" {
+		if !strings.EqualFold(p.Sender.Login, reviewer) {
+			return Event{}, ErrIgnored{Reason: "changes requested by " + p.Sender.Login}
+		}
+		if !strings.EqualFold(p.PullRequest.User.Login, fixer) {
+			return Event{}, ErrIgnored{Reason: "pull request by " + p.PullRequest.User.Login}
+		}
+		ev, err := openPR(p)
+		ev.Auto = true
+		return ev, err
+	}
+	if p.Action != "assigned" {
+		return Event{}, ErrIgnored{Reason: "action " + p.Action}
+	}
+	for _, a := range p.PullRequest.Assignees {
+		if strings.EqualFold(a.Login, fixer) {
+			return openPR(p)
+		}
+	}
+	return Event{}, ErrIgnored{Reason: fixer + " is not assigned"}
+}
+
+// openPR は open で draft でない PR のイベントだけを Event にする。
+func openPR(p forgejoPayload) (Event, error) {
 	if p.PullRequest == nil {
 		return Event{}, errors.New("payload has no pull_request")
 	}
@@ -107,10 +161,11 @@ func ParseForgejo(eventHeader string, body []byte, reviewer string) (Event, erro
 // ForgejoHandler は Forgejo の webhook を受ける http.Handler。
 // 検証して対象のイベントだけ Enqueue に渡し、処理の完了は待たずにすぐ応答する。
 type ForgejoHandler struct {
-	Secret   []byte
-	Reviewer string
-	Enqueue  func(Event)
-	Log      *slog.Logger
+	Secret []byte
+	// Parse は検証済みの本文を Event にする（ParseForgejo か ParseForgejoFix を包んだもの）。
+	Parse   func(eventHeader string, body []byte) (Event, error)
+	Enqueue func(Event)
+	Log     *slog.Logger
 }
 
 func (h *ForgejoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -130,7 +185,7 @@ func (h *ForgejoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	delivery := r.Header.Get("X-Forgejo-Delivery")
-	ev, err := ParseForgejo(r.Header.Get("X-Forgejo-Event"), body, h.Reviewer)
+	ev, err := h.Parse(r.Header.Get("X-Forgejo-Event"), body)
 	var ign ErrIgnored
 	switch {
 	case errors.As(err, &ign):
@@ -145,7 +200,7 @@ func (h *ForgejoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ev.Delivery = delivery
-	h.Log.Info("review requested", "pr", ev.Ref, "head", ev.HeadSHA, "delivery", delivery)
+	h.Log.Info("webhook accepted", "pr", ev.Ref, "head", ev.HeadSHA, "delivery", delivery)
 	h.Enqueue(ev)
 	w.WriteHeader(http.StatusAccepted)
 }

@@ -64,21 +64,59 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	if !filepath.IsAbs(o.Home) {
 		return Result{}, fmt.Errorf("home directory is unknown: %q", o.Home)
 	}
+	ws, err := o.CreateWorkspace(ctx, pr, "review")
+	if err != nil {
+		return Result{}, err
+	}
+	defer o.RemoveWorkspace(ws.Path)
+	wt := ws.Path
 
+	if err := cleanWorkspace(wt); err != nil {
+		return Result{}, err
+	}
+	req.Commits = o.commits(ctx, ws.RepoPath, pr)
+	if err := os.MkdirAll(filepath.Join(wt, ".review"), 0o755); err != nil {
+		return Result{}, err
+	}
+	if err := os.WriteFile(filepath.Join(wt, InputFile), []byte(Input(req)), 0o644); err != nil {
+		return Result{}, err
+	}
+	done, err := o.Launch(ctx, wt, "review", Prompt, filepath.Join(wt, ExitFile))
+	if err != nil {
+		return Result{}, err
+	}
+	defer done()
+	var r Result
+	err = o.Wait(ctx, filepath.Join(wt, ResultFile), filepath.Join(wt, ExitFile), func(data []byte) (err error) {
+		r, err = ParseResult(data)
+		return err
+	})
+	return r, err
+}
+
+// Workspace は PR の head で作った Orca のワークスペース。
+type Workspace struct {
+	Path     string // ワークスペース（git worktree）のパス
+	RepoPath string // Orca に登録したリポジトリ本体のパス
+}
+
+// CreateWorkspace は PR の head を取ってきて、Orca のワークスペースを作る。名前は prefix で始まる。
+// 片付けは呼び出し側が RemoveWorkspace で行う。
+func (o *Orca) CreateWorkspace(ctx context.Context, pr forge.PullRequest, prefix string) (Workspace, error) {
 	// Orca に登録したリポジトリは Forgejo と同じ名前にしておく。
 	repo := "name:" + pr.Ref.Repo
 	repoPath, err := o.repoPath(ctx, repo)
 	if err != nil {
-		return Result{}, err
+		return Workspace{}, err
 	}
 	// PR の head はまだ手元にないことがあるので取ってくる。
 	// shortcut: リモート名は origin 決め打ち。別名のリポジトリが出てきたら設定にする。
 	if _, err := o.run(ctx, repoPath, "git", "fetch", "--quiet", "origin", fmt.Sprintf("refs/pull/%d/head", pr.Ref.Number)); err != nil {
-		return Result{}, fmt.Errorf("fetch pull head: %w", err)
+		return Workspace{}, fmt.Errorf("fetch pull head: %w", err)
 	}
 
-	// 時刻を付けて、前のレビューの片付けに失敗していても名前がぶつからないようにする
-	name := fmt.Sprintf("review-%s-%d-%.8s-%s", pr.Ref.Repo, pr.Ref.Number, pr.HeadSHA, time.Now().Format("150405"))
+	// 時刻を付けて、前の片付けに失敗していても名前がぶつからないようにする
+	name := fmt.Sprintf("%s-%s-%d-%.8s-%s", prefix, pr.Ref.Repo, pr.Ref.Number, pr.HeadSHA, time.Now().Format("150405"))
 	args := []string{"worktree", "create", "--name", name, "--repo", repo, "--base-branch", pr.HeadSHA,
 		"--setup", "skip", "--json"} // setup（pnpm install など）は PR のスクリプトを動かすので走らせない
 	if pr.URL != "" {
@@ -86,7 +124,7 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	}
 	out, err := o.run(ctx, "", o.Bin, args...)
 	if err != nil {
-		return Result{}, fmt.Errorf("create worktree: %w", err)
+		return Workspace{}, fmt.Errorf("create worktree: %w", err)
 	}
 	var created struct {
 		Result struct {
@@ -96,82 +134,87 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out, &created); err != nil || created.Result.Worktree.Path == "" {
-		return Result{}, fmt.Errorf("create worktree: unexpected output: %s", out)
+		return Workspace{}, fmt.Errorf("create worktree: unexpected output: %s", out)
 	}
-	wt := created.Result.Worktree.Path
-	defer o.remove(wt)
+	return Workspace{Path: created.Result.Worktree.Path, RepoPath: repoPath}, nil
+}
 
-	if err := cleanWorkspace(wt); err != nil {
-		return Result{}, err
+// Launch はワークスペースの Orca の端末で、権限を絞った agy を prompt で起動する。
+// 終わるまで done を呼ばない（設定の一時ファイルを消す）。
+func (o *Orca) Launch(ctx context.Context, wt, title, prompt, exitFile string) (done func(), err error) {
+	if !filepath.IsAbs(o.Home) {
+		return nil, fmt.Errorf("home directory is unknown: %q", o.Home)
 	}
-	req.Commits = o.commits(ctx, repoPath, pr)
-	if err := os.MkdirAll(filepath.Join(wt, ".review"), 0o755); err != nil {
-		return Result{}, err
-	}
-	if err := os.WriteFile(filepath.Join(wt, InputFile), []byte(Input(req)), 0o644); err != nil {
-		return Result{}, err
-	}
-	// 設定はレビュー役が書き換えられない場所に置く（~/.cache は拒否している）
+	// 設定はエージェントが書き換えられない場所に置く（~/.cache は拒否している）
 	cache := filepath.Join(o.Home, ".cache")
 	if err := os.MkdirAll(cache, 0o700); err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	settings, err := agySettings(o.Home)
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	sf, err := os.CreateTemp(cache, "reviewbot-agy-*.json")
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
-	defer os.Remove(sf.Name())
+	done = func() { _ = os.Remove(sf.Name()) }
 	_, werr := sf.Write(settings)
 	if err := errors.Join(werr, sf.Close()); err != nil {
-		return Result{}, err
+		done()
+		return nil, err
 	}
-	if _, err := o.run(ctx, "", o.Bin, "terminal", "create", "--worktree", "path:"+wt, "--title", "review",
-		"--command", agyCommand(sf.Name(), o.Model, Prompt, filepath.Join(wt, ExitFile)), "--json"); err != nil {
-		return Result{}, fmt.Errorf("launch agent: %w", err)
+	if err := o.LaunchCommand(ctx, wt, title, agyCommand(sf.Name(), o.Model, prompt, exitFile)); err != nil {
+		done()
+		return nil, err
 	}
-	return o.wait(ctx, wt)
+	return done, nil
 }
 
-// wait は結果ファイルが現れるまで待つ。読めない JSON が続けて 2 回出たら諦める
+// LaunchCommand はワークスペースの Orca の端末で command を実行する。終了は WithExitFile で知らせる。
+func (o *Orca) LaunchCommand(ctx context.Context, wt, title, command string) error {
+	if _, err := o.run(ctx, "", o.Bin, "terminal", "create", "--worktree", "path:"+wt, "--title", title,
+		"--command", command, "--json"); err != nil {
+		return fmt.Errorf("launch agent: %w", err)
+	}
+	return nil
+}
+
+// Wait は結果ファイルが現れるまで待ち、parse に渡す。parse が続けて 2 回失敗したら諦める
 // （エージェントには tmp に書いてから mv するよう頼んでいるので、普通は書きかけを読まない）。
-// agy が終わって結果がなければ、タイムアウトを待たずに諦める。
-func (o *Orca) wait(ctx context.Context, wt string) (Result, error) {
-	path := filepath.Join(wt, ResultFile)
+// エージェントが終わって（exitPath が書かれて）結果がなければ、タイムアウトを待たずに諦める。
+func (o *Orca) Wait(ctx context.Context, resultPath, exitPath string, parse func([]byte) error) error {
 	var lastErr error
 	t := time.NewTicker(o.Poll)
 	defer t.Stop()
 	for {
 		// 終了を見た後に結果ファイルを読むので、終了の直前に書かれた結果は取りこぼさない
-		code, exitErr := readRegular(filepath.Join(wt, ExitFile))
+		code, exitErr := readRegular(exitPath)
 		if exitErr != nil && !errors.Is(exitErr, os.ErrNotExist) {
-			return Result{}, exitErr
+			return exitErr
 		}
-		if data, err := readRegular(path); err == nil {
-			r, err := ParseResult(data)
+		if data, err := readRegular(resultPath); err == nil {
+			err := parse(data)
 			if err == nil {
-				return r, nil
+				return nil
 			}
 			if lastErr != nil {
 				// このあとワークスペースごと消えるので、中身の先頭を残す
-				o.Log.Warn("broken review result", "head", string(data[:min(len(data), 500)]), "err", err)
-				return Result{}, err
+				o.Log.Warn("broken agent result", "head", string(data[:min(len(data), 500)]), "err", err)
+				return err
 			}
 			lastErr = err
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return Result{}, err
+			return err
 		} else if exitErr == nil && len(code) > 0 { // 空ならシェルが書いている途中
-			return Result{}, fmt.Errorf("agent stopped without writing a result (exit %s)", bytes.TrimSpace(code))
+			return fmt.Errorf("agent stopped without writing a result (exit %s)", bytes.TrimSpace(code))
 		}
 		select {
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return Result{}, fmt.Errorf("agent did not finish within %s", o.Timeout)
+				return fmt.Errorf("agent did not finish within %s", o.Timeout)
 			}
-			return Result{}, ctx.Err()
+			return ctx.Err()
 		case <-t.C:
 		}
 	}
@@ -219,12 +262,12 @@ func (o *Orca) repoPath(ctx context.Context, repo string) (string, error) {
 	return shown.Result.Repo.Path, nil
 }
 
-// remove はワークスペースを消す。エージェントの端末も止まる。キャンセル後でも消せるよう別の ctx を使う。
-func (o *Orca) remove(wt string) {
+// RemoveWorkspace はワークスペースを消す。エージェントの端末も止まる。キャンセル後でも消せるよう別の ctx を使う。
+func (o *Orca) RemoveWorkspace(wt string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if _, err := o.run(ctx, "", o.Bin, "worktree", "rm", "--worktree", "path:"+wt, "--force", "--delete-branch", "--json"); err != nil {
-		o.Log.Warn("remove review worktree", "path", wt, "err", err)
+		o.Log.Warn("remove worktree", "path", wt, "err", err)
 	}
 }
 

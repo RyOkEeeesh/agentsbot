@@ -1,6 +1,6 @@
 # agentsbot
 
-Forgejo の PR を扱う bot をまとめたリポジトリ。今はレビュー bot（`reviewbot`）だけ。
+Forgejo の PR を扱う bot をまとめたリポジトリ。レビュー bot（`reviewbot`）と修正 bot（`fixbot`、下の「fixbot」）が別々に常駐する。
 
 ## reviewbot
 
@@ -14,12 +14,14 @@ diff の取得とレビューの投稿はプログラムが行い、エージェ
 
 ```
 cmd/reviewbot/      エントリポイント（HTTP サーバー・設定）
-internal/webhook/   署名検証・イベントの正規化（review_requested かつ reviewer 指定のみ）
+cmd/fixbot/         修正 bot のエントリポイント
+internal/webhook/   署名検証・イベントの正規化（review_requested かつ reviewer 指定、または fixer の担当者への追加）
 internal/forge/     Forgejo クライアント（PR 取得・diff 取得・過去のレビュー取得・レビュー投稿）
 internal/prep/      diff の解析・除外・行番号付きの本文・サイズ上限
 internal/runner/    エージェントにレビューを頼み、結果の JSON を受け取る（Orca 経由）
 internal/queue/     ジョブの直列化（同じ PR の新しい依頼が来たら実行中のものをキャンセル）
 internal/pipeline/  1 件の依頼の処理（途中で head が動いたらやり直す）
+internal/fix/       修正 bot の処理（直す指摘の選び出し・commit・push 前の確認・push）
 ```
 
 ## 方針
@@ -278,6 +280,60 @@ curl https://reviewbot.kaji.fyi/webhook/forgejo -X POST -d '{}'   # 署名がな
 
 PR のレビュアーに `reviewer` を指定すると、Orca に `review-<repo>-<番号>-…` のワークスペースができて agy がレビューし、数分でレビューが付く（ワークスペースは終わると消える）。
 `REVIEWBOT_LOG_LEVEL=debug` にすると、無視した webhook の理由もログに出る。
+
+## fixbot
+
+PR の担当者に `fixer`（`FIXBOT_FIXER`。kaji-dev では `agent`）を追加すると、未解消のレビューの指摘をエージェントに直させ、PR の head ブランチに push する。
+終わったら（直せなかったとき・断ったときも）結果を PR にコメントし、担当者から外す。もう一度追加すればやり直せる。このときの再レビューは人が依頼する。
+
+自動の往復: `fixer` が作った PR に `reviewer`（`FIXBOT_REVIEWER`）が変更要求を付けると、担当者の追加なしで直して push し、`reviewer` に再レビューを依頼する。承認されるまで回るが、自動の修正は 1 つの PR につき 3 回まで（コメントの目印 `<!-- fixbot:auto -->` を数える）。push しなかったときは再レビューを頼まずに止まる。人の PR や人の変更要求では動かない。
+`fixer` の PR を出したエージェントのセッションは、変更要求への対応を fixbot に任せて手を出さない（同時に直すと、後から push した側が拒否される）。
+
+- 直す対象: resolve されていない行コメント（同じ path:line のスレッドのどれかが resolve 済みなら除く）と、承認以外のレビューの本文
+- 断るもの: draft・closed の PR、fork からの PR、head ブランチが default ブランチの PR、head に `.fix` がある PR
+- エージェントは Claude Code（既定は Sonnet）。シェルは渡さず、ファイルの道具（Read・Grep・Glob・Edit・Write）をワークスペースの中に閉じ込め、PR に入った設定・hooks・MCP・CLAUDE.md は読まない（`--restricted --safe-mode --strict-mcp-config`）。編集と `.fix/result.json` を書くだけで、commit と push はプログラムが行う（hooks は動かさず、force はしない）
+- claude を更新したら `go test -tags live -run Live -v ./internal/fix` で制限を確かめ直す
+- push しないとき: 変更がない、`.forgejo/` `.gitea/` `.github/` `.claude/` `.mcp.json` や agy の設定フォルダを変更した、修正の間に head が動いた（人の push を優先し、やり直さない）
+- 修正中に別の人を担当者に足しても、実行中の修正は止めない
+
+### 設定（環境変数）
+
+| 変数 | 既定 | 内容 |
+|---|---|---|
+| `FIXBOT_LISTEN` | `:8081` | |
+| `FIXBOT_FORGEJO_URL` | `https://forgejo.kaji.fyi` | API と push の宛先 |
+| `FIXBOT_FORGEJO_TOKEN` | （必須） | `fixer` のトークン（repository と issue の読み書き） |
+| `FIXBOT_WEBHOOK_SECRET` | （必須、16 文字以上） | |
+| `FIXBOT_FIXER` | `fixer` | bot のログイン名。commit の author にもなる |
+| `FIXBOT_REVIEWER` | `reviewer` | レビュー bot のログイン名。この人の変更要求で自動に直し、再レビューを依頼する |
+| `FIXBOT_ORCA_BIN` | `orca` | |
+| `FIXBOT_CLAUDE_BIN` | `claude` | |
+| `FIXBOT_MODEL` | `sonnet` | claude の `--model` |
+| `FIXBOT_TIMEOUT` | `30m` | 1 件の修正にかけてよい時間 |
+| `FIXBOT_LOG_LEVEL` | `info` | |
+
+### 配置
+
+| もの | 場所 |
+|---|---|
+| バイナリ | `~/.local/bin/fixbot` |
+| 設定 | `~/.config/fixbot/env`（権限 600） |
+| ユニット | `~/.config/systemd/user/fixbot.service`（`deploy/fixbot.service`） |
+| ログ | `~/.local/state/fixbot/fixbot.log` |
+| 受け口 | `fixbot.kaji.fyi` → `192.168.0.203:8081`（DNS・Caddy・ファイアウォール） |
+
+```sh
+mkdir -p ~/.local/bin ~/.config/fixbot ~/.config/systemd/user ~/.local/state/fixbot
+install -m 600 fixbot.env ~/.config/fixbot/env
+cp deploy/fixbot.service ~/.config/systemd/user/
+go build -o ~/.local/bin/fixbot ./cmd/fixbot
+export XDG_RUNTIME_DIR=/run/user/999
+systemctl --user daemon-reload
+systemctl --user enable --now fixbot
+```
+
+Forgejo では、組織の webhook を 1 つ足す（送り先 `https://fixbot.kaji.fyi/webhook/forgejo`、シークレットは `FIXBOT_WEBHOOK_SECRET`、トリガーはカスタムイベントで「Pull Request Assigned」と「Pull Request Reviewed」）。
+`fixer` には、対象のリポジトリへの書き込み（push・コメント・担当者の変更・レビューの依頼）が要る。
 
 ## 開発
 

@@ -8,15 +8,15 @@ import (
 	"strings"
 )
 
-// agentConfigDirs はワークスペース直下にあると、agy が中の hooks や MCP のコマンドを
+// AgentConfigDirs はワークスペース直下にあると、agy が中の hooks や MCP のコマンドを
 // サンドボックスの外で実行するフォルダ。PR から持ち込めるので起動前に消す。
 // 2026-12-09 に実機で確かめた一覧。agy を更新したら live テストで確かめ直す。
-var agentConfigDirs = []string{".agents", ".agent", "_agents", "_agent"}
+var AgentConfigDirs = []string{".agents", ".agent", "_agents", "_agent"}
 
 // cleanWorkspace は PR が持ち込んだ agy の設定と、結果・終了のファイルを消す。
 // symlink はリンクだけが消えるので、.review が外を指していても、そこへは書かない。
 func cleanWorkspace(wt string) error {
-	for _, d := range append([]string{".review"}, agentConfigDirs...) {
+	for _, d := range append([]string{".review"}, AgentConfigDirs...) {
 		if err := os.RemoveAll(filepath.Join(wt, d)); err != nil {
 			return err
 		}
@@ -59,16 +59,21 @@ func agySettings(home string) ([]byte, error) {
 }
 
 // agyCommand は Orca の端末で実行する行を作る。-p は確認が要る操作を待たずに拒否して終わる。
-// 終了はシェルが exitFile（絶対パス）に書くので、agy が起動できなくても分かる。
-// agy が .review を壊していても書けるよう、直前に、ディレクトリでない・symlink の親を消して mkdir -p し、古い exitFile を消す（symlink の先は書かない）。
 func agyCommand(settingsPath, model, prompt, exitFile string) string {
-	c := "agy --sandbox --mode accept-edits --settings " + shellQuote(settingsPath)
+	c := "agy --sandbox --mode accept-edits --settings " + ShellQuote(settingsPath)
 	if model != "" {
-		c += " --model " + shellQuote(model)
+		c += " --model " + ShellQuote(model)
 	}
-	d := shellQuote(filepath.Dir(exitFile))
-	f := shellQuote(exitFile)
-	return c + " -p " + shellQuote(prompt) + "; c=$?; if [ -L " + d + " ] || [ ! -d " + d + " ]; then rm -rf " + d + "; fi; mkdir -p " + d + " && rm -rf " + f + " && echo $c > " + f
+	return WithExitFile(c+" -p "+ShellQuote(prompt), exitFile)
 }
 
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+// WithExitFile は command の終了コードをシェルが exitFile（絶対パス）に書くようにする。エージェントが起動できなくても分かる。
+// エージェントが置き場所を壊していても書けるよう、直前に、ディレクトリでない・symlink の親を消して mkdir -p し、古い exitFile を消す（symlink の先は書かない）。
+func WithExitFile(command, exitFile string) string {
+	d := ShellQuote(filepath.Dir(exitFile))
+	f := ShellQuote(exitFile)
+	return command + "; c=$?; if [ -L " + d + " ] || [ ! -d " + d + " ]; then rm -rf " + d + "; fi; mkdir -p " + d + " && rm -rf " + f + " && echo $c > " + f
+}
+
+// ShellQuote は s を sh の 1 つの引数にする。
+func ShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
