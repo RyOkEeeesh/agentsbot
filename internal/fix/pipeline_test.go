@@ -1,6 +1,7 @@
 package fix
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -195,6 +196,19 @@ func TestNoChanges(t *testing.T) {
 		t.Error("pushed")
 	}
 	assertReported(t, f, "変更がありません")
+}
+
+// 変更なしのように push しない終わり方も、ログに 1 行残る。
+func TestFinishedIsLogged(t *testing.T) {
+	f := &fakeForge{prs: []forge.PullRequest{openPR}, reviews: pendingReview}
+	c := goodChange
+	c.Commit, c.Files = "", nil
+	var buf bytes.Buffer
+	pl := &Pipeline{Forge: f, Agent: &fakeAgent{change: c}, Pusher: &fakePusher{}, Fixer: "fixer", Reviewer: "reviewer", Log: slog.New(slog.NewTextHandler(&buf, nil))}
+	pl.Handle(context.Background(), webhook.Event{Ref: openPR.Ref, Delivery: "d"})
+	if got := buf.String(); !strings.Contains(got, `msg="fix finished"`) || !strings.Contains(got, "pushed=false") || !strings.Contains(got, "result=変更がありません。") {
+		t.Errorf("log = %s", got)
+	}
 }
 
 func TestForbiddenFiles(t *testing.T) {

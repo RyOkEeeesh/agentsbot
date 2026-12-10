@@ -90,6 +90,9 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 		}
 	}
 
+	// どう終わったかをログだけで追えるよう、コメントの 1 行目を残す
+	log.Info("fix finished", "pushed", pushed, "result", strings.SplitN(msg, "\n", 2)[0])
+
 	// 停止で ctx が切れていても、担当を残さないよう最後まで行う
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
