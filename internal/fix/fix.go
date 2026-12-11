@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strings"
 
@@ -30,6 +31,7 @@ const Prompt = "PR のレビューの指摘を直してください。" + InputF
 type Result struct {
 	Fixed   []string `json:"fixed"`
 	Skipped []Skip   `json:"skipped"`
+	Delete  []string `json:"delete"` // 消してほしいファイル。シェルがないので、プログラムが消す
 }
 
 // Skip は直さなかった指摘と理由。
@@ -52,6 +54,11 @@ func ParseResult(data []byte) (Result, error) {
 	for i, s := range r.Skipped {
 		if strings.TrimSpace(s.Item) == "" || strings.TrimSpace(s.Reason) == "" {
 			return r, fmt.Errorf("skipped %d has no item or reason", i)
+		}
+	}
+	for _, d := range r.Delete {
+		if !fs.ValidPath(d) || d == "." || d == Dir || strings.HasPrefix(d, Dir+"/") {
+			return r, fmt.Errorf("delete %q is not a path inside the workspace", d)
 		}
 	}
 	return r, nil
@@ -137,9 +144,12 @@ commit と push はプログラムが行います。
 `+"```json"+`
 {
   "fixed": ["直した指摘の path:line と、何をどう直したか（日本語）"],
-  "skipped": [{"item": "直さなかった指摘の path:line か要約", "reason": "理由（日本語）"}]
+  "skipped": [{"item": "直さなかった指摘の path:line か要約", "reason": "理由（日本語）"}],
+  "delete": ["消してほしいファイルの、ワークスペースからの相対パス"]
 }
 `+"```"+`
+
+ファイルを消したいときは Write で空にせず、"delete" に書く（なければ []）。消すのはプログラムで、%[2]s の外の相対パスだけ書ける。
 
 ## PR
 

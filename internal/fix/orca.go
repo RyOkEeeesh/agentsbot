@@ -81,11 +81,29 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string)
 	}); err != nil {
 		return Change{}, err
 	}
+	if err := removeFiles(ws.Path, res.Delete); err != nil {
+		return Change{}, err
+	}
 	sha, files, err := Git{GitDir: gitDir, WorkTree: ws.Path}.Commit(ctx, a.Author, a.Email, commitMessage(res))
 	if err != nil {
 		return Change{}, err
 	}
 	return Change{Result: res, Commit: sha, Files: files, GitDir: commonDir}, nil
+}
+
+// removeFiles は dir の中の paths を消す。os.Root なので、symlink をたどって dir の外へ出ることはない。
+func removeFiles(dir string, paths []string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, p := range paths {
+		if err := root.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("delete %s: %w", p, err)
+		}
+	}
+	return nil
 }
 
 func revParse(ctx context.Context, dir string, args ...string) (string, error) {

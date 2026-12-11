@@ -1,6 +1,8 @@
 package fix
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -41,12 +43,15 @@ func TestPendingAllResolved(t *testing.T) {
 }
 
 func TestParseResult(t *testing.T) {
-	r, err := ParseResult([]byte(`{"fixed":["a.go:3 の nil チェック"],"skipped":[{"item":"b.go:9","reason":"仕様どおり"}]}`))
+	r, err := ParseResult([]byte(`{"fixed":["a.go:3 の nil チェック"],"skipped":[{"item":"b.go:9","reason":"仕様どおり"}],"delete":["old.go","sub/x.go"]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(r.Fixed) != 1 || r.Skipped[0].Reason != "仕様どおり" {
 		t.Errorf("unexpected result: %+v", r)
+	}
+	if !reflect.DeepEqual(r.Delete, []string{"old.go", "sub/x.go"}) {
+		t.Errorf("Delete = %v", r.Delete)
 	}
 	for name, in := range map[string]string{
 		"unknown field": `{"fixed":[],"skipped":[],"x":1}`,
@@ -54,6 +59,11 @@ func TestParseResult(t *testing.T) {
 		"empty item":    `{"fixed":[],"skipped":[{"item":" ","reason":"r"}]}`,
 		"trailing":      `{"fixed":[],"skipped":[]} {}`,
 		"not json":      `fixed`,
+		"delete ..":     `{"fixed":[],"skipped":[],"delete":["../x"]}`,
+		"delete abs":    `{"fixed":[],"skipped":[],"delete":["/etc/passwd"]}`,
+		"delete .fix":   `{"fixed":[],"skipped":[],"delete":[".fix/input.md"]}`,
+		"delete dot":    `{"fixed":[],"skipped":[],"delete":["."]}`,
+		"delete .fix dir": `{"fixed":[],"skipped":[],"delete":[".fix"]}`,
 	} {
 		if _, err := ParseResult([]byte(in)); err == nil {
 			t.Errorf("%s: want error", name)
@@ -88,5 +98,24 @@ func TestClaudeCommand(t *testing.T) {
 	}
 	if strings.Contains(got, "Bash") {
 		t.Errorf("command gives a shell: %q", got)
+	}
+}
+
+func TestRemoveFiles(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(dir, "a.go"), nil, 0o644)
+	os.WriteFile(filepath.Join(outside, "x"), nil, 0o644)
+	os.Symlink(outside, filepath.Join(dir, "link"))
+	if err := removeFiles(dir, []string{"a.go", "gone.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "a.go")); !os.IsNotExist(err) {
+		t.Errorf("a.go not removed: %v", err)
+	}
+	if err := removeFiles(dir, []string{"link/x"}); err == nil {
+		t.Error("removed through symlink")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "x")); err != nil {
+		t.Errorf("file outside removed: %v", err)
 	}
 }
