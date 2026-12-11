@@ -49,7 +49,7 @@ type Pipeline struct {
 }
 
 // Handle は queue から呼ばれる。担当者の追加か、誰かの変更要求（ev.Auto）で動き、どう終わっても結果をコメントし、
-// 担当なら外す。自動のときは push できたら変更要求を出した人に再レビューを依頼する。
+// 担当なら外す。自動のときは変更要求を出した人に再レビューを依頼する（bot には push できたときだけ）。
 func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	log := p.Log.With("pr", ev.Ref, "delivery", ev.Delivery, "auto", ev.Auto)
 	// 停止で待機中のまま呼ばれたときも、担当を残さないよう PR は止まっていない ctx で取る
@@ -84,7 +84,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	default:
 		msg, pushed = p.run(ctx, pr, log)
 		switch {
-		case pushed && ev.Auto:
+		case askAgain(ev, byBot, pushed):
 			msg += "\n" + ev.RequestedBy + " に再レビューを依頼します。\n"
 		case pushed:
 			msg += "\n再レビューは必要なら依頼してください。\n"
@@ -108,11 +108,17 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 			log.Error("unassign", "err", err)
 		}
 	}
-	if ev.Auto && pushed {
+	if askAgain(ev, byBot, pushed) {
 		if err := p.Forge.RequestReview(ctx, pr.Ref, ev.RequestedBy); err != nil {
 			log.Error("request review", "err", err)
 		}
 	}
+}
+
+// askAgain は、変更要求を出した人に再レビューを依頼するか。bot には push したときだけ（同じ指摘で空回りしないよう）、
+// 人には結果を見てもらうため push しなくても依頼する。
+func askAgain(ev webhook.Event, byBot, pushed bool) bool {
+	return ev.Auto && (pushed || !byBot)
 }
 
 // autoRounds は、これまでに自動で直そうとした回数（fixer が目印付きで付けたコメントの数）を返す。

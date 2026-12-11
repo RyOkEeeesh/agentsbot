@@ -427,12 +427,23 @@ func TestHumanRequestPushesAndRequestsReviewFromHuman(t *testing.T) {
 	}
 }
 
-func TestHumanRequestWithoutPushDoesNotRequestReview(t *testing.T) {
+// 人の変更要求は、push しなくても結果を見てもらうためにその人に再レビューを依頼する（bot と違い往復は続かない）。
+func TestHumanRequestWithoutPushStillRequestsReview(t *testing.T) {
 	c := goodChange
 	c.Commit, c.Files = "", nil
-	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview}
-	runEvent(t, f, &fakeAgent{change: c}, &fakePusher{}, context.Background(), "kaji")
-	if len(f.reviewReq) != 0 || len(f.comments) != 1 || strings.Contains(f.comments[0], autoMark) {
-		t.Errorf("reviewReq=%v comments=%q", f.reviewReq, f.comments)
+	for name, a := range map[string]*fakeAgent{
+		"no changes":  {change: c},
+		"agent error": {err: errors.New("boom")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview}
+			runEvent(t, f, a, &fakePusher{}, context.Background(), "kaji")
+			if len(f.reviewReq) != 1 || f.reviewReq[0] != "kaji" {
+				t.Errorf("reviewReq=%v", f.reviewReq)
+			}
+			if len(f.comments) != 1 || !strings.Contains(f.comments[0], "kaji に再レビュー") || strings.Contains(f.comments[0], autoMark) {
+				t.Errorf("comments=%q", f.comments)
+			}
+		})
 	}
 }
