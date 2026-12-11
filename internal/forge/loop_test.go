@@ -11,28 +11,27 @@ import (
 	"testing"
 )
 
+// Forgejo の issue コメント一覧は page を無視して毎回全件を返す（2026-12-11 に実機で確認）。
 func TestListComments(t *testing.T) {
+	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/repos/kaji-dev/r/issues/3/comments" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
-		switch r.URL.Query().Get("page") {
-		case "1":
-			io.WriteString(w, `[{"body":"a","user":{"login":"agent"}},{"body":"b","user":{"login":"u"}}]`)
-		case "2":
-			io.WriteString(w, `[{"body":"c","user":{"login":"agent"}}]`)
-		default:
-			io.WriteString(w, `[]`)
+		if calls++; calls > 1 {
+			http.Error(w, "called again", http.StatusTooManyRequests)
+			return
 		}
+		io.WriteString(w, `[{"body":"a","user":{"login":"agent"}},{"body":"b","user":{"login":"u"}}]`)
 	}))
 	defer srv.Close()
 	got, err := NewForgejo(srv.URL, "t", srv.Client()).ListComments(context.Background(), fixRef)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Comment{{Author: "agent", Body: "a"}, {Author: "u", Body: "b"}, {Author: "agent", Body: "c"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("ListComments = %+v", got)
+	want := []Comment{{Author: "agent", Body: "a"}, {Author: "u", Body: "b"}}
+	if !reflect.DeepEqual(got, want) || calls != 1 {
+		t.Errorf("ListComments = %+v, calls = %d", got, calls)
 	}
 }
 
