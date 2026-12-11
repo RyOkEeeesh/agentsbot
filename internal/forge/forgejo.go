@@ -330,22 +330,19 @@ type Comment struct {
 
 // ListComments は PR の普通のコメントを古い順に返す。
 func (f *Forgejo) ListComments(ctx context.Context, ref PRRef) ([]Comment, error) {
-	var out []Comment
-	for page := 1; ; page++ {
-		var list []struct {
-			Body string      `json:"body"`
-			User forgejoUser `json:"user"`
-		}
-		if err := f.getJSON(ctx, fmt.Sprintf("%s/comments?limit=50&page=%d", f.issuePath(ref), page), &list); err != nil {
-			return nil, err
-		}
-		if len(list) == 0 {
-			return out, nil
-		}
-		for _, c := range list {
-			out = append(out, Comment{Author: c.User.Login, Body: c.Body})
-		}
+	// この API は page と limit を無視して全件を返す。ページを送ると同じ中身が返り続けて終わらない
+	var list []struct {
+		Body string      `json:"body"`
+		User forgejoUser `json:"user"`
 	}
+	if err := f.getJSON(ctx, f.issuePath(ref)+"/comments", &list); err != nil {
+		return nil, err
+	}
+	out := make([]Comment, 0, len(list))
+	for _, c := range list {
+		out = append(out, Comment{Author: c.User.Login, Body: c.Body})
+	}
+	return out, nil
 }
 
 // RequestReview は login に PR のレビューを依頼する（済んだレビューの依頼し直しにもなる）。
