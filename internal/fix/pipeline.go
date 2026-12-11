@@ -22,7 +22,7 @@ type Forge interface {
 	RequestReview(ctx context.Context, ref forge.PRRef, login string) error
 }
 
-// maxAutoRounds は、reviewer の変更要求で自動に直す回数の上限（1 つの PR につき）。
+// maxAutoRounds は、reviewer bot の変更要求で自動に直す回数の上限（1 つの PR につき）。人の変更要求は数えない。
 const maxAutoRounds = 3
 
 // autoMark は自動で直したときのコメントに付ける目印。数えて回数の上限を決める。
@@ -43,13 +43,13 @@ type Pipeline struct {
 	Agent  Agent
 	Pusher Pusher
 	Fixer  string // bot のログイン名
-	// Reviewer はレビュー bot のログイン名。自動で直して push したら、再レビューを依頼する。
+	// Reviewer はレビュー bot のログイン名。この bot の変更要求で直した回数だけ maxAutoRounds で止める。
 	Reviewer string
 	Log      *slog.Logger
 }
 
-// Handle は queue から呼ばれる。担当者の追加か reviewer の変更要求（ev.Auto）で動き、どう終わっても結果をコメントし、
-// 担当なら外す。自動のときは push できたら再レビューを依頼する。
+// Handle は queue から呼ばれる。担当者の追加か、誰かの変更要求（ev.Auto）で動き、どう終わっても結果をコメントし、
+// 担当なら外す。自動のときは push できたら変更要求を出した人に再レビューを依頼する。
 func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	log := p.Log.With("pr", ev.Ref, "delivery", ev.Delivery, "auto", ev.Auto)
 	// 停止で待機中のまま呼ばれたときも、担当を残さないよう PR は止まっていない ctx で取る
@@ -69,24 +69,28 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 
 	var msg string
 	pushed := false
-	if ev.Auto {
-		n, err := p.autoRounds(ctx, pr.Ref)
-		switch {
-		case err != nil:
-			msg = p.failed(ctx, log, "これまでの自動の修正の回数を数えられませんでした", err)
-		case n >= maxAutoRounds:
-			msg = fmt.Sprintf("自動の修正が %d 回に達したので、ここからは人に任せます。続けるなら担当者に %s を追加してください。", maxAutoRounds, p.Fixer)
-		default:
-			msg, pushed = p.run(ctx, pr, log)
-			if pushed {
-				msg += "\n" + p.Reviewer + " に再レビューを依頼します。\n"
-			}
-			msg += "\n" + autoMark + "\n"
-		}
-	} else {
+	// 上限は bot 同士の往復を止めるためのもの。人の変更要求は人が 1 回ずつ出すので数えない
+	byBot := ev.Auto && strings.EqualFold(ev.RequestedBy, p.Reviewer)
+	var n int
+	var countErr error
+	if byBot {
+		n, countErr = p.autoRounds(ctx, pr.Ref)
+	}
+	switch {
+	case countErr != nil:
+		msg = p.failed(ctx, log, "これまでの自動の修正の回数を数えられませんでした", countErr)
+	case byBot && n >= maxAutoRounds:
+		msg = fmt.Sprintf("自動の修正が %d 回に達したので、ここからは人に任せます。続けるなら担当者に %s を追加してください。", maxAutoRounds, p.Fixer)
+	default:
 		msg, pushed = p.run(ctx, pr, log)
-		if pushed {
+		switch {
+		case pushed && ev.Auto:
+			msg += "\n" + ev.RequestedBy + " に再レビューを依頼します。\n"
+		case pushed:
 			msg += "\n再レビューは必要なら依頼してください。\n"
+		}
+		if byBot {
+			msg += "\n" + autoMark + "\n"
 		}
 	}
 
@@ -105,7 +109,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 		}
 	}
 	if ev.Auto && pushed {
-		if err := p.Forge.RequestReview(ctx, pr.Ref, p.Reviewer); err != nil {
+		if err := p.Forge.RequestReview(ctx, pr.Ref, ev.RequestedBy); err != nil {
 			log.Error("request review", "err", err)
 		}
 	}

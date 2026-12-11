@@ -24,8 +24,10 @@ type Event struct {
 	Delivery string
 	Ref      forge.PRRef
 	HeadSHA  string
-	// Auto は、人の合図（担当者の追加）ではなく reviewer の変更要求で自動に起きたこと。
+	// Auto は、担当者の追加ではなく変更要求で自動に起きたこと。
 	Auto bool
+	// RequestedBy は変更要求を出した人（Auto のときだけ）。直したらこの人に再レビューを依頼する。
+	RequestedBy string
 }
 
 // ErrIgnored は検証は通ったが、レビュー対象ではないイベント。
@@ -99,8 +101,9 @@ func ParseForgejo(eventHeader string, body []byte, reviewer string) (Event, erro
 //
 //   - PR の担当者に fixer が足された（X-Forgejo-Event: pull_request、action が assigned）。本文からは誰が足されたかが
 //     分からないので、今の担当者に fixer がいるかで見る（別の人が足されたときにも通る。そのときの扱いは受ける側で決める）
-//   - fixer が作った PR に reviewer が変更要求を付けた（X-Forgejo-Event: pull_request_rejected）。Auto が true になる
-func ParseForgejoFix(eventHeader string, body []byte, fixer, reviewer string) (Event, error) {
+//   - fixer が作った PR に fixer 以外の誰かが変更要求を付けた（X-Forgejo-Event: pull_request_rejected）。Auto が true になり、
+//     RequestedBy に変更要求を出した人が入る
+func ParseForgejoFix(eventHeader string, body []byte, fixer string) (Event, error) {
 	if eventHeader != "pull_request" && eventHeader != "pull_request_rejected" {
 		return Event{}, ErrIgnored{Reason: "event " + eventHeader}
 	}
@@ -112,14 +115,17 @@ func ParseForgejoFix(eventHeader string, body []byte, fixer, reviewer string) (E
 		return Event{}, errors.New("payload has no pull_request")
 	}
 	if eventHeader == "pull_request_rejected" {
-		if !strings.EqualFold(p.Sender.Login, reviewer) {
-			return Event{}, ErrIgnored{Reason: "changes requested by " + p.Sender.Login}
+		if p.Sender.Login == "" {
+			return Event{}, errors.New("payload has no sender")
+		}
+		if strings.EqualFold(p.Sender.Login, fixer) {
+			return Event{}, ErrIgnored{Reason: "changes requested by fixer itself"}
 		}
 		if !strings.EqualFold(p.PullRequest.User.Login, fixer) {
 			return Event{}, ErrIgnored{Reason: "pull request by " + p.PullRequest.User.Login}
 		}
 		ev, err := openPR(p)
-		ev.Auto = true
+		ev.Auto, ev.RequestedBy = true, p.Sender.Login
 		return ev, err
 	}
 	if p.Action != "assigned" {

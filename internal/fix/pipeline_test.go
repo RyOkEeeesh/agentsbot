@@ -106,13 +106,14 @@ func run(t *testing.T, f *fakeForge, a *fakeAgent, ctx context.Context) *fakePus
 
 func runWith(t *testing.T, f *fakeForge, a *fakeAgent, p *fakePusher, ctx context.Context) *fakePusher {
 	t.Helper()
-	return runEvent(t, f, a, p, ctx, false)
+	return runEvent(t, f, a, p, ctx, "")
 }
 
-func runEvent(t *testing.T, f *fakeForge, a *fakeAgent, p *fakePusher, ctx context.Context, auto bool) *fakePusher {
+// requestedBy が空でなければ、その人の変更要求で自動に起きたイベントにする。
+func runEvent(t *testing.T, f *fakeForge, a *fakeAgent, p *fakePusher, ctx context.Context, requestedBy string) *fakePusher {
 	t.Helper()
 	pl := &Pipeline{Forge: f, Agent: a, Pusher: p, Fixer: "fixer", Reviewer: "reviewer", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	pl.Handle(ctx, webhook.Event{Ref: openPR.Ref, Delivery: "d", Auto: auto})
+	pl.Handle(ctx, webhook.Event{Ref: openPR.Ref, Delivery: "d", Auto: requestedBy != "", RequestedBy: requestedBy})
 	return p
 }
 
@@ -346,8 +347,8 @@ var notAssigned = with(func(p *forge.PullRequest) { p.Assignees = nil })
 func TestAutoPushesAndRequestsReview(t *testing.T) {
 	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview,
 		existing: []forge.Comment{{Author: "fixer", Body: "x " + autoMark}, {Author: "u", Body: autoMark}, {Author: "u", Body: autoMark}}}
-	p := runEvent(t, f, &fakeAgent{change: goodChange}, &fakePusher{}, context.Background(), true)
-	if len(p.pushed) != 1 || len(f.reviewReq) != 1 || f.reviewReq[0] != "reviewer" {
+	p := runEvent(t, f, &fakeAgent{change: goodChange}, &fakePusher{}, context.Background(), "Reviewer")
+	if len(p.pushed) != 1 || len(f.reviewReq) != 1 || f.reviewReq[0] != "Reviewer" {
 		t.Errorf("pushed=%v reviewReq=%v", p.pushed, f.reviewReq)
 	}
 	if len(f.comments) != 1 || !strings.Contains(f.comments[0], autoMark) {
@@ -367,7 +368,7 @@ func TestAutoWithoutPushDoesNotRequestReview(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview}
-			runEvent(t, f, a, &fakePusher{}, context.Background(), true)
+			runEvent(t, f, a, &fakePusher{}, context.Background(), "Reviewer")
 			if len(f.reviewReq) != 0 {
 				t.Errorf("reviewReq=%v", f.reviewReq)
 			}
@@ -379,13 +380,9 @@ func TestAutoWithoutPushDoesNotRequestReview(t *testing.T) {
 }
 
 func TestAutoStopsAtLimit(t *testing.T) {
-	var existing []forge.Comment
-	for range maxAutoRounds {
-		existing = append(existing, forge.Comment{Author: "Fixer", Body: "直しました\n" + autoMark})
-	}
-	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview, existing: existing}
+	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview, existing: atLimit()}
 	a := &fakeAgent{change: goodChange}
-	runEvent(t, f, a, &fakePusher{}, context.Background(), true)
+	runEvent(t, f, a, &fakePusher{}, context.Background(), "Reviewer")
 	if a.calls != 0 || len(f.reviewReq) != 0 {
 		t.Errorf("agent=%d reviewReq=%v", a.calls, f.reviewReq)
 	}
@@ -397,11 +394,45 @@ func TestAutoStopsAtLimit(t *testing.T) {
 func TestAutoCountErrorStops(t *testing.T) {
 	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview, commentsErr: errors.New("comments down")}
 	a := &fakeAgent{change: goodChange}
-	runEvent(t, f, a, &fakePusher{}, context.Background(), true)
+	runEvent(t, f, a, &fakePusher{}, context.Background(), "Reviewer")
 	if a.calls != 0 || len(f.reviewReq) != 0 {
 		t.Errorf("agent=%d reviewReq=%v", a.calls, f.reviewReq)
 	}
 	if len(f.comments) != 1 || !strings.Contains(f.comments[0], "comments down") {
 		t.Errorf("comments=%q", f.comments)
+	}
+}
+
+func atLimit() []forge.Comment {
+	var existing []forge.Comment
+	for range maxAutoRounds {
+		existing = append(existing, forge.Comment{Author: "Fixer", Body: "直しました\n" + autoMark})
+	}
+	return existing
+}
+
+// 人の変更要求は上限を数えず、その人に再レビューを依頼し、目印は付けない。
+func TestHumanRequestPushesAndRequestsReviewFromHuman(t *testing.T) {
+	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview, existing: atLimit()}
+	a := &fakeAgent{change: goodChange}
+	p := runEvent(t, f, a, &fakePusher{}, context.Background(), "kaji")
+	if a.calls != 1 || len(p.pushed) != 1 || len(f.reviewReq) != 1 || f.reviewReq[0] != "kaji" {
+		t.Errorf("agent=%d pushed=%v reviewReq=%v", a.calls, p.pushed, f.reviewReq)
+	}
+	if len(f.comments) != 1 || !strings.Contains(f.comments[0], "kaji に再レビュー") || strings.Contains(f.comments[0], autoMark) {
+		t.Errorf("comments=%q", f.comments)
+	}
+	if len(f.unassign) != 0 {
+		t.Errorf("unassigned although not assigned: %v", f.unassign)
+	}
+}
+
+func TestHumanRequestWithoutPushDoesNotRequestReview(t *testing.T) {
+	c := goodChange
+	c.Commit, c.Files = "", nil
+	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview}
+	runEvent(t, f, &fakeAgent{change: c}, &fakePusher{}, context.Background(), "kaji")
+	if len(f.reviewReq) != 0 || len(f.comments) != 1 || strings.Contains(f.comments[0], autoMark) {
+		t.Errorf("reviewReq=%v comments=%q", f.reviewReq, f.comments)
 	}
 }

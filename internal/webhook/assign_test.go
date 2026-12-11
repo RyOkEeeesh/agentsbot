@@ -14,7 +14,7 @@ const assigned = `{
 }`
 
 func TestParseForgejoAssign(t *testing.T) {
-	ev, err := ParseForgejoFix("pull_request", []byte(assigned), "fixer", "reviewer")
+	ev, err := ParseForgejoFix("pull_request", []byte(assigned), "fixer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestParseForgejoAssignIgnored(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := ParseForgejoFix(c.event, []byte(c.body), "fixer", "reviewer")
+			_, err := ParseForgejoFix(c.event, []byte(c.body), "fixer")
 			var ign ErrIgnored
 			if !errors.As(err, &ign) {
 				t.Fatalf("want ErrIgnored, got %v", err)
@@ -54,12 +54,32 @@ const rejected = `{
 }`
 
 func TestParseForgejoFixRejected(t *testing.T) {
-	ev, err := ParseForgejoFix("pull_request_rejected", []byte(rejected), "fixer", "reviewer")
+	ev, err := ParseForgejoFix("pull_request_rejected", []byte(rejected), "fixer")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev.Ref.Key() != "forgejo:kaji-dev/kakebo#6" || ev.HeadSHA != "aaa111" || !ev.Auto {
+	if ev.Ref.Key() != "forgejo:kaji-dev/kakebo#6" || ev.HeadSHA != "aaa111" || !ev.Auto || ev.RequestedBy != "Reviewer" {
 		t.Errorf("unexpected event: %+v", ev)
+	}
+}
+
+func TestParseForgejoFixRejectedByHuman(t *testing.T) {
+	body := strings.Replace(rejected, `"login": "Reviewer"`, `"login": "someone"`, 1)
+	ev, err := ParseForgejoFix("pull_request_rejected", []byte(body), "fixer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ev.Auto || ev.RequestedBy != "someone" {
+		t.Errorf("unexpected event: %+v", ev)
+	}
+}
+
+func TestParseForgejoFixRejectedNoSender(t *testing.T) {
+	body := strings.Replace(rejected, `"login": "Reviewer"`, `"login": ""`, 1)
+	_, err := ParseForgejoFix("pull_request_rejected", []byte(body), "fixer")
+	var ign ErrIgnored
+	if err == nil || errors.As(err, &ign) {
+		t.Fatalf("want non-ignored error, got %v", err)
 	}
 }
 
@@ -67,14 +87,14 @@ func TestParseForgejoFixRejectedIgnored(t *testing.T) {
 	cases := map[string]struct{ event, body string }{
 		"approved":        {"pull_request_approved", rejected},
 		"review comment":  {"pull_request_comment", rejected},
-		"human reviewer":  {"pull_request_rejected", strings.Replace(rejected, `"login": "Reviewer"`, `"login": "someone"`, 1)},
+		"by fixer itself": {"pull_request_rejected", strings.Replace(rejected, `"login": "Reviewer"`, `"login": "fixer"`, 1)},
 		"human pr author": {"pull_request_rejected", strings.Replace(rejected, `"login": "Fixer"`, `"login": "someone"`, 1)},
 		"draft":           {"pull_request_rejected", strings.Replace(rejected, `"draft": false`, `"draft": true`, 1)},
 		"closed":          {"pull_request_rejected", strings.Replace(rejected, `"state": "open"`, `"state": "closed"`, 1)},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := ParseForgejoFix(c.event, []byte(c.body), "fixer", "reviewer")
+			_, err := ParseForgejoFix(c.event, []byte(c.body), "fixer")
 			var ign ErrIgnored
 			if !errors.As(err, &ign) {
 				t.Fatalf("want ErrIgnored, got %v", err)
