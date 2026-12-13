@@ -317,7 +317,7 @@ func TestOrcaReviewAgentExitsWithoutResult(t *testing.T) {
 		}
 	}
 	_, err := newTestOrca(f, time.Second).Review(context.Background(), req)
-	if err == nil || !strings.Contains(err.Error(), "without writing") || !strings.Contains(err.Error(), "127") {
+	if !errors.Is(err, ErrNoResult) || !strings.Contains(err.Error(), "127") {
 		t.Errorf("err = %v", err)
 	}
 }

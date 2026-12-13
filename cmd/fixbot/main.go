@@ -30,6 +30,7 @@ type config struct {
 	OrcaBin       string
 	ClaudeBin     string
 	Model         string
+	FallbackModel string // claude が使えないときにフォールバックする agy のモデル。空なら無効
 	Timeout       time.Duration
 }
 
@@ -44,6 +45,10 @@ func loadConfig() (config, error) {
 		OrcaBin:       getenv("FIXBOT_ORCA_BIN", "orca"),
 		ClaudeBin:     getenv("FIXBOT_CLAUDE_BIN", "claude"),
 		Model:         getenv("FIXBOT_MODEL", "sonnet"),
+		FallbackModel: "gemini-4-hydrogen",
+	}
+	if v, ok := os.LookupEnv("FIXBOT_FALLBACK_MODEL"); ok {
+		c.FallbackModel = v
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(getenv("FIXBOT_LOG_LEVEL", "info"))); err != nil {
 		return c, fmt.Errorf("FIXBOT_LOG_LEVEL: %w", err)
@@ -86,13 +91,24 @@ func run() error {
 	defer stop()
 
 	fc := forge.NewForgejo(cfg.ForgejoURL, cfg.ForgejoToken, &http.Client{Timeout: 60 * time.Second})
+	var agent fix.Agent = &fix.OrcaAgent{
+		Orca:   runner.NewOrca(cfg.OrcaBin, "", cfg.Timeout, log), // モデルは claude 側で指定する
+		Claude: cfg.ClaudeBin, Model: cfg.Model,
+		Author: cfg.Fixer, Email: cfg.Fixer + "@noreply.forgejo.kaji.fyi",
+	}
+	if cfg.FallbackModel != "" {
+		agent = &fix.FallbackAgent{
+			Primary: agent,
+			Fallback: &fix.OrcaAgent{
+				Orca:   runner.NewOrca(cfg.OrcaBin, cfg.FallbackModel, cfg.Timeout, log),
+				Author: cfg.Fixer, Email: cfg.Fixer + "@noreply.forgejo.kaji.fyi",
+			},
+			Log: log,
+		}
+	}
 	pl := &fix.Pipeline{
-		Forge: fc,
-		Agent: &fix.OrcaAgent{
-			Orca:   runner.NewOrca(cfg.OrcaBin, "", cfg.Timeout, log), // モデルは claude 側で指定する
-			Claude: cfg.ClaudeBin, Model: cfg.Model,
-			Author: cfg.Fixer, Email: cfg.Fixer + "@noreply.forgejo.kaji.fyi",
-		},
+		Forge:    fc,
+		Agent:    agent,
 		Pusher:   fix.ForgejoPusher{BaseURL: cfg.ForgejoURL, Login: cfg.Fixer, Token: cfg.ForgejoToken},
 		Fixer:    cfg.Fixer,
 		Reviewer: cfg.Reviewer,
@@ -133,7 +149,7 @@ func run() error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "timeout", cfg.Timeout)
+		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "fallback_model", cfg.FallbackModel, "timeout", cfg.Timeout)
 		errc <- srv.ListenAndServe()
 	}()
 

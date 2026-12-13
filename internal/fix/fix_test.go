@@ -1,6 +1,11 @@
 package fix
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,6 +13,7 @@ import (
 	"testing"
 
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/runner"
 )
 
 func TestPending(t *testing.T) {
@@ -124,4 +130,102 @@ func TestRemoveFiles(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(outside, "x")); err != nil {
 		t.Errorf("file outside removed: %v", err)
 	}
+}
+
+func TestCheckAgySafe(t *testing.T) {
+	if err := checkAgySafe(t.TempDir()); err != nil {
+		t.Errorf("clean dir: %v", err)
+	}
+	for _, d := range runner.AgentConfigDirs {
+		t.Run(d, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var ref Refusal
+			if err := checkAgySafe(dir); !errors.As(err, &ref) || !strings.Contains(ref.Reason, d) {
+				t.Errorf("err = %v, want Refusal mentioning %s", err, d)
+			}
+		})
+	}
+	// symlink でも拒否する
+	dir := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, ".agents")); err != nil {
+		t.Fatal(err)
+	}
+	var ref Refusal
+	if err := checkAgySafe(dir); !errors.As(err, &ref) {
+		t.Errorf("symlink: err = %v, want Refusal", err)
+	}
+}
+
+func TestFallbackAgent(t *testing.T) {
+	noResultErr := fmt.Errorf("%w (exit 1)", runner.ErrNoResult)
+	fallbackChange := Change{Commit: "fb1", Files: []string{"b.go"}}
+
+	t.Run("primary succeeds", func(t *testing.T) {
+		p, fb := &fakeAgent{change: goodChange}, &fakeAgent{change: fallbackChange}
+		fa := &FallbackAgent{Primary: p, Fallback: fb}
+		ch, err := fa.Fix(context.Background(), openPR, "in")
+		if err != nil || ch.Commit != goodChange.Commit || fb.calls != 0 {
+			t.Errorf("ch=%+v err=%v fb.calls=%d", ch, err, fb.calls)
+		}
+	})
+
+	t.Run("primary ErrNoResult falls back", func(t *testing.T) {
+		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{change: fallbackChange}
+		var log bytes.Buffer
+		fa := &FallbackAgent{Primary: p, Fallback: fb, Log: slog.New(slog.NewTextHandler(&log, nil))}
+		ch, err := fa.Fix(context.Background(), openPR, "in")
+		if err != nil || ch.Commit != fallbackChange.Commit || p.calls != 1 || fb.calls != 1 {
+			t.Fatalf("ch=%+v err=%v p=%d fb=%d", ch, err, p.calls, fb.calls)
+		}
+		if !strings.Contains(log.String(), "falling back") {
+			t.Errorf("log = %s", log.String())
+		}
+	})
+
+	t.Run("does not fall back on refusal or other errors", func(t *testing.T) {
+		for name, err := range map[string]error{
+			"refusal": Refusal{Reason: "no"},
+			"timeout": errors.New("agent did not finish within 30m0s"),
+			"decode":  errors.New("decode result: invalid"),
+		} {
+			t.Run(name, func(t *testing.T) {
+				p, fb := &fakeAgent{err: err}, &fakeAgent{change: fallbackChange}
+				fa := &FallbackAgent{Primary: p, Fallback: fb}
+				if _, got := fa.Fix(context.Background(), openPR, "in"); !errors.Is(got, err) || fb.calls != 0 {
+					t.Errorf("got=%v fb.calls=%d", got, fb.calls)
+				}
+			})
+		}
+	})
+
+	t.Run("does not fall back when canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{change: fallbackChange}
+		fa := &FallbackAgent{Primary: p, Fallback: fb}
+		if _, err := fa.Fix(ctx, openPR, "in"); !errors.Is(err, runner.ErrNoResult) || fb.calls != 0 {
+			t.Errorf("err=%v fb.calls=%d", err, fb.calls)
+		}
+	})
+
+	t.Run("preserves fallback refusal", func(t *testing.T) {
+		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{err: Refusal{Reason: "PR に `.agents` がある"}}
+		fa := &FallbackAgent{Primary: p, Fallback: fb}
+		var ref Refusal
+		if _, err := fa.Fix(context.Background(), openPR, "in"); !errors.As(err, &ref) || ref.Reason != "PR に `.agents` がある" {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("combines error when fallback also fails", func(t *testing.T) {
+		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{err: errors.New("agy broke")}
+		fa := &FallbackAgent{Primary: p, Fallback: fb}
+		_, err := fa.Fix(context.Background(), openPR, "in")
+		if err == nil || !strings.Contains(err.Error(), "exit 1") || !strings.Contains(err.Error(), "agy broke") {
+			t.Errorf("err = %v", err)
+		}
+	})
 }

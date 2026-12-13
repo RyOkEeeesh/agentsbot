@@ -180,6 +180,9 @@ func (o *Orca) LaunchCommand(ctx context.Context, wt, title, command string) err
 	return nil
 }
 
+// ErrNoResult はエージェントが結果ファイルを書かずに終了したときのエラー。
+var ErrNoResult = errors.New("agent stopped without writing a result")
+
 // Wait は結果ファイルが現れるまで待ち、parse に渡す。parse が続けて 2 回失敗したら諦める
 // （エージェントには tmp に書いてから mv するよう頼んでいるので、普通は書きかけを読まない）。
 // エージェントが終わって（exitPath が書かれて）結果がなければ、タイムアウトを待たずに諦める。
@@ -207,7 +210,7 @@ func (o *Orca) Wait(ctx context.Context, resultPath, exitPath string, parse func
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		} else if exitErr == nil && len(code) > 0 { // 空ならシェルが書いている途中
-			return fmt.Errorf("agent stopped without writing a result (exit %s)", bytes.TrimSpace(code))
+			return fmt.Errorf("%w (exit %s)", ErrNoResult, bytes.TrimSpace(code))
 		}
 		select {
 		case <-ctx.Done():

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,12 +22,40 @@ type Change struct {
 	GitDir string   // push に使う git ディレクトリ（リポジトリ本体。worktree を消しても残る）
 }
 
-// OrcaAgent は Orca のワークスペースで Claude Code に修正させ、commit まで行う。
+// OrcaAgent は Orca のワークスペースでエージェントに修正させ、commit まで行う。
+// Claude が空でなければ Claude Code を、空なら権限を絞った agy（Orca.Model）を使う。
 type OrcaAgent struct {
 	Orca          *runner.Orca // Timeout は 1 件の修正にかけてよい時間
-	Claude        string       // claude コマンド
-	Model         string       // 例: sonnet
+	Claude        string       // claude コマンド。空なら agy を使う
+	Model         string       // claude の --model（例: sonnet）。agy のときは Orca.Model を使う
 	Author, Email string       // commit の author
+}
+
+// FallbackAgent は Primary が結果を書かずに終了したとき（利用制限・認証切れ・起動失敗など）だけ
+// Fallback に切り替えてやり直す。Refusal・キャンセル・タイムアウト・壊れた JSON では切り替えない。
+type FallbackAgent struct {
+	Primary  Agent
+	Fallback Agent
+	Log      *slog.Logger
+}
+
+func (f *FallbackAgent) Fix(ctx context.Context, pr forge.PullRequest, input string) (Change, error) {
+	ch, err := f.Primary.Fix(ctx, pr, input)
+	if err == nil || f.Fallback == nil || ctx.Err() != nil || !errors.Is(err, runner.ErrNoResult) {
+		return ch, err
+	}
+	if f.Log != nil {
+		f.Log.Warn("primary agent stopped without result, falling back", "pr", pr.Ref, "err", err)
+	}
+	ch, err2 := f.Fallback.Fix(ctx, pr, input)
+	if err2 != nil {
+		var refusal Refusal
+		if errors.As(err2, &refusal) || ctx.Err() != nil {
+			return Change{}, err2
+		}
+		return Change{}, fmt.Errorf("primary (%v) 失敗後のフォールバックも失敗: %w", err, err2)
+	}
+	return ch, nil
 }
 
 // claudeCommand は修正役の claude を起動する行を作る。シェルを渡さず、ファイルの道具を作業ディレクトリ（ワークスペース）に
@@ -43,7 +72,11 @@ func claudeCommand(bin, model, prompt string) string {
 func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string) (Change, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Orca.Timeout)
 	defer cancel()
-	ws, err := a.Orca.CreateWorkspace(ctx, pr, "fix")
+	prefix := "fix"
+	if a.Claude == "" {
+		prefix = "fix-agy"
+	}
+	ws, err := a.Orca.CreateWorkspace(ctx, pr, prefix)
 	if err != nil {
 		return Change{}, err
 	}
@@ -64,6 +97,11 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Change{}, err
 	}
+	if a.Claude == "" {
+		if err := checkAgySafe(ws.Path); err != nil {
+			return Change{}, err
+		}
+	}
 	if err := os.Mkdir(filepath.Join(ws.Path, Dir), 0o755); err != nil {
 		return Change{}, err
 	}
@@ -71,8 +109,16 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string)
 		return Change{}, err
 	}
 	exit := filepath.Join(ws.Path, ExitFile)
-	if err := a.Orca.LaunchCommand(ctx, ws.Path, "fix", runner.WithExitFile(claudeCommand(a.Claude, a.Model, Prompt), exit)); err != nil {
-		return Change{}, err
+	if a.Claude != "" {
+		if err := a.Orca.LaunchCommand(ctx, ws.Path, "fix", runner.WithExitFile(claudeCommand(a.Claude, a.Model, Prompt), exit)); err != nil {
+			return Change{}, err
+		}
+	} else {
+		done, err := a.Orca.Launch(ctx, ws.Path, "fix", Prompt, exit)
+		if err != nil {
+			return Change{}, err
+		}
+		defer done()
 	}
 	var res Result
 	if err := a.Orca.Wait(ctx, filepath.Join(ws.Path, ResultFile), exit, func(data []byte) (err error) {
@@ -89,6 +135,19 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string)
 		return Change{}, err
 	}
 	return Change{Result: res, Commit: sha, Files: files, GitDir: commonDir}, nil
+}
+
+// checkAgySafe は PR に agy の設定フォルダが入っていないか確かめる。
+// 消すと削除が commit に入るので、あれば起動せずに断る。
+func checkAgySafe(wt string) error {
+	for _, d := range runner.AgentConfigDirs {
+		if _, err := os.Lstat(filepath.Join(wt, d)); err == nil {
+			return Refusal{Reason: fmt.Sprintf("PR に `%s` があるので、agy では直せません。", d)}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // removeFiles は dir の中の paths を消す。os.Root なので、symlink をたどって dir の外へ出ることはない。
