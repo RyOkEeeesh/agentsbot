@@ -68,7 +68,7 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	defer o.RemoveWorkspace(ws.Path)
+	defer o.RemoveWorkspace(ws)
 	wt := ws.Path
 
 	if err := cleanWorkspace(wt); err != nil {
@@ -98,6 +98,7 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 type Workspace struct {
 	Path     string // ワークスペース（git worktree）のパス
 	RepoPath string // Orca に登録したリポジトリ本体のパス
+	Branch   string // Orca が作ったローカルブランチ名（refs/heads/ なし）
 }
 
 // CreateWorkspace は PR の head を取ってきて、Orca のワークスペースを作る。名前は prefix で始まる。
@@ -129,14 +130,19 @@ func (o *Orca) CreateWorkspace(ctx context.Context, pr forge.PullRequest, prefix
 	var created struct {
 		Result struct {
 			Worktree struct {
-				Path string `json:"path"`
+				Path   string `json:"path"`
+				Branch string `json:"branch"`
 			} `json:"worktree"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out, &created); err != nil || created.Result.Worktree.Path == "" {
 		return Workspace{}, fmt.Errorf("create worktree: unexpected output: %s", out)
 	}
-	return Workspace{Path: created.Result.Worktree.Path, RepoPath: repoPath}, nil
+	return Workspace{
+		Path:     created.Result.Worktree.Path,
+		RepoPath: repoPath,
+		Branch:   strings.TrimPrefix(created.Result.Worktree.Branch, "refs/heads/"),
+	}, nil
 }
 
 // Launch はワークスペースの Orca の端末で、権限を絞った agy を prompt で起動する。
@@ -265,12 +271,18 @@ func (o *Orca) repoPath(ctx context.Context, repo string) (string, error) {
 	return shown.Result.Repo.Path, nil
 }
 
-// RemoveWorkspace はワークスペースを消す。エージェントの端末も止まる。キャンセル後でも消せるよう別の ctx を使う。
-func (o *Orca) RemoveWorkspace(wt string) {
+// RemoveWorkspace はワークスペースと一時ブランチを消す。エージェントの端末も止まる。キャンセル後でも消せるよう別の ctx を使う。
+func (o *Orca) RemoveWorkspace(ws Workspace) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if _, err := o.run(ctx, "", o.Bin, "worktree", "rm", "--worktree", "path:"+wt, "--force", "--delete-branch", "--json"); err != nil {
-		o.Log.Warn("remove worktree", "path", wt, "err", err)
+	if _, err := o.run(ctx, "", o.Bin, "worktree", "rm", "--worktree", "path:"+ws.Path, "--force", "--delete-branch", "--json"); err != nil {
+		o.Log.Warn("remove worktree", "path", ws.Path, "err", err)
+	}
+	if ws.Branch != "" && ws.RepoPath != "" {
+		// orca worktree rm --delete-branch は未マージのブランチを残すので、ここで確実に消す。
+		if _, err := o.run(ctx, ws.RepoPath, "git", "branch", "-D", "--", ws.Branch); err != nil && !strings.Contains(err.Error(), "not found") {
+			o.Log.Warn("delete branch", "repo", ws.RepoPath, "branch", ws.Branch, "err", err)
+		}
 	}
 }
 

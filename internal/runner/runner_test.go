@@ -147,7 +147,7 @@ func (f *fakeOrca) run(_ context.Context, _ string, name string, args ...string)
 	case "repo show":
 		return []byte(`{"ok":true,"result":{"repo":{"path":"/repos/kakebo"}}}`), nil
 	case "worktree create":
-		return []byte(fmt.Sprintf(`{"ok":true,"result":{"worktree":{"path":%q}}}`, f.wt)), nil
+		return []byte(fmt.Sprintf(`{"ok":true,"result":{"worktree":{"path":%q,"branch":"refs/heads/agent/review-kakebo-7"}}}`, f.wt)), nil
 	case "log --max-count=50":
 		if f.gitLog != nil {
 			return f.gitLog()
@@ -207,7 +207,7 @@ func TestOrcaReview(t *testing.T) {
 	if l := strings.Join(f.launch, " "); strings.Contains(l, "--model") || !strings.Contains(l, "agy --sandbox --mode accept-edits --settings '"+filepath.Join(f.wt, "home", ".cache")+"/") {
 		t.Errorf("launch = %s", l)
 	}
-	want := "orca repo show\ngit fetch --quiet\norca worktree create\ngit log --max-count=50\norca terminal create\norca worktree rm"
+	want := "orca repo show\ngit fetch --quiet\norca worktree create\ngit log --max-count=50\norca terminal create\norca worktree rm\ngit branch -D"
 	if got := f.called(); got != want {
 		t.Errorf("calls =\n%s\nwant\n%s", got, want)
 	}
@@ -246,7 +246,7 @@ func TestOrcaReviewCleansUpOnTimeoutAndCancel(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "did not finish") {
 		t.Errorf("err = %v", err)
 	}
-	if !strings.HasSuffix(f.called(), "orca worktree rm") {
+	if !strings.HasSuffix(f.called(), "orca worktree rm\ngit branch -D") {
 		t.Errorf("calls = %s", f.called())
 	}
 
@@ -256,7 +256,7 @@ func TestOrcaReviewCleansUpOnTimeoutAndCancel(t *testing.T) {
 	if _, err := newTestOrca(f, time.Second).Review(ctx, req); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v", err)
 	}
-	if !strings.HasSuffix(f.called(), "orca worktree rm") {
+	if !strings.HasSuffix(f.called(), "orca worktree rm\ngit branch -D") {
 		t.Errorf("calls = %s", f.called())
 	}
 }

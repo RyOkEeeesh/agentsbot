@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +36,40 @@ func TestOrcaReviewCleansUpWhenLaunchFails(t *testing.T) {
 	if _, err := o.Review(context.Background(), req); !errors.Is(err, launchErr) {
 		t.Errorf("err = %v", err)
 	}
-	if !strings.HasSuffix(f.called(), "orca terminal create\norca worktree rm") {
+	if !strings.HasSuffix(f.called(), "orca terminal create\norca worktree rm\ngit branch -D") {
 		t.Errorf("calls = %s", f.called())
+	}
+}
+
+func TestRemoveWorkspaceDeletesBranch(t *testing.T) {
+	var gotDir string
+	var gotArgs []string
+	var log bytes.Buffer
+	o := NewOrca("orca", "", time.Second, slog.New(slog.NewTextHandler(&log, nil)))
+	o.run = func(_ context.Context, dir, name string, args ...string) ([]byte, error) {
+		if name == "git" {
+			gotDir = dir
+			gotArgs = args
+			return nil, errors.New("git [branch -D -- agent/review-kakebo-7]: exit status 1: error: branch 'agent/review-kakebo-7' not found.")
+		}
+		return []byte(`{"ok":true}`), nil
+	}
+	o.RemoveWorkspace(Workspace{Path: "/wt", RepoPath: "/repos/kakebo", Branch: "agent/review-kakebo-7"})
+	if gotDir != "/repos/kakebo" || strings.Join(gotArgs, " ") != "branch -D -- agent/review-kakebo-7" {
+		t.Errorf("git call = dir:%q args:%v", gotDir, gotArgs)
+	}
+	if log.Len() != 0 {
+		t.Errorf("not found should not warn, got %s", log.String())
+	}
+
+	o.run = func(_ context.Context, _, name string, _ ...string) ([]byte, error) {
+		if name == "git" {
+			return nil, errors.New("branch is checked out")
+		}
+		return []byte(`{"ok":true}`), nil
+	}
+	o.RemoveWorkspace(Workspace{Path: "/wt", RepoPath: "/repos/kakebo", Branch: "agent/review-kakebo-7"})
+	if !strings.Contains(log.String(), "delete branch") {
+		t.Errorf("expected warning log, got %q", log.String())
 	}
 }

@@ -80,7 +80,7 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string)
 	if err != nil {
 		return Change{}, err
 	}
-	defer a.Orca.RemoveWorkspace(ws.Path)
+	defer a.Orca.RemoveWorkspace(ws)
 
 	// エージェントが .git を書き換える前に控える
 	gitDir, err := revParse(ctx, ws.Path, "--absolute-git-dir")
