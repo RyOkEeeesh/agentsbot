@@ -20,6 +20,7 @@ type Forge interface {
 	Unassign(ctx context.Context, ref forge.PRRef, login string) error
 	ListComments(ctx context.Context, ref forge.PRRef) ([]forge.Comment, error)
 	RequestReview(ctx context.Context, ref forge.PRRef, login string) error
+	ReplyComment(ctx context.Context, ref forge.PRRef, reviewID int64, c forge.PastComment, body string) error
 }
 
 // maxAutoRounds は、reviewer bot の変更要求で自動に直す回数の上限（1 つの PR につき）。人の変更要求は数えない。
@@ -165,10 +166,10 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 		return p.failed(ctx, log, "修正に失敗しました", err), false
 	}
 	if change.Commit == "" {
-		return "変更がありません。\n" + report(change.Result), false
+		return "変更がありません。\n" + report(change.Result, p.reply(ctx, log, pr.Ref, pending, change.Result.Replies)), false
 	}
 	if bad := Forbidden(change.Files); len(bad) > 0 {
-		return "次のファイルを変更したので、push しませんでした。\n\n- `" + strings.Join(bad, "`\n- `") + "`\n" + report(change.Result), false
+		return "次のファイルを変更したので、push しませんでした。\n\n- `" + strings.Join(bad, "`\n- `") + "`\n" + report(change.Result, change.Result.Replies), false
 	}
 
 	// 人の push を優先する。確認と push の間に動いても、force しないので git が拒否する。
@@ -186,7 +187,36 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 		return p.failed(ctx, log, "push に失敗しました", err), false
 	}
 	log.Info("fix pushed", "commit", change.Commit, "files", len(change.Files))
-	return fmt.Sprintf("%s に push しました（%.8s）。\n%s", pr.HeadBranch, change.Commit, report(change.Result)), true
+	left := p.reply(ctx, log, pr.Ref, pending, change.Result.Replies)
+	return fmt.Sprintf("%s に push しました（%.8s）。\n%s", pr.HeadBranch, change.Commit, report(change.Result, left)), true
+}
+
+// reply はエージェントの返信を、同じ path:line の未解消の行コメントのうち一番新しいもののスレッドに付ける。
+// 直した内容が届かない（push を断った・失敗した）ときは、返信が実際と食い違うので呼ばない。
+// 付けられなかった返信を返す（PR のコメントに書いて、対応の記録を失わないようにする）。
+func (p *Pipeline) reply(ctx context.Context, log *slog.Logger, ref forge.PRRef, pending []forge.PastReview, replies []Reply) []Reply {
+	var left []Reply
+	for _, r := range replies {
+		var reviewID int64
+		var target forge.PastComment
+		for _, rev := range pending {
+			for _, c := range rev.Comments {
+				if c.Path == r.Path && c.Line == r.Line {
+					reviewID, target = rev.ID, c
+				}
+			}
+		}
+		if reviewID == 0 {
+			log.Warn("reply: no pending comment", "path", r.Path, "line", r.Line)
+			left = append(left, r)
+			continue
+		}
+		if err := p.Forge.ReplyComment(ctx, ref, reviewID, target, r.Body); err != nil {
+			log.Error("reply", "path", r.Path, "line", r.Line, "err", err)
+			left = append(left, r)
+		}
+	}
+	return left
 }
 
 func (p *Pipeline) failed(ctx context.Context, log *slog.Logger, what string, err error) string {
@@ -198,8 +228,15 @@ func (p *Pipeline) failed(ctx context.Context, log *slog.Logger, what string, er
 	return fmt.Sprintf("%s。\n\n```\n%s\n```", what, err)
 }
 
-func report(r Result) string {
+// report は PR のコメントに書く対応の一覧。行コメントへの対応はスレッドに返信するので、返信できなかった分（replies）だけ書く。
+func report(r Result, replies []Reply) string {
 	var b strings.Builder
+	if len(replies) > 0 {
+		b.WriteString("\n### 行コメントへの対応\n\n")
+		for _, rp := range replies {
+			fmt.Fprintf(&b, "- %s:%d: %s\n", rp.Path, rp.Line, rp.Body)
+		}
+	}
 	if len(r.Fixed) > 0 {
 		b.WriteString("\n### 直したもの\n\n")
 		for _, f := range r.Fixed {

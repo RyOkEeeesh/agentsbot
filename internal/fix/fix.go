@@ -31,7 +31,15 @@ const Prompt = "PR のレビューの指摘を直してください。" + InputF
 type Result struct {
 	Fixed   []string `json:"fixed"`
 	Skipped []Skip   `json:"skipped"`
-	Delete  []string `json:"delete"` // 消してほしいファイル。シェルがないので、プログラムが消す
+	Delete  []string `json:"delete"`  // 消してほしいファイル。シェルがないので、プログラムが消す
+	Replies []Reply  `json:"replies"` // 行コメントのスレッドへの返信。返信がないと reviewer が同じ指摘を繰り返す
+}
+
+// Reply は path:line の行コメントのスレッドに付ける返信。
+type Reply struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Body string `json:"body"`
 }
 
 // Skip は直さなかった指摘と理由。
@@ -54,6 +62,11 @@ func ParseResult(data []byte) (Result, error) {
 	for i, s := range r.Skipped {
 		if strings.TrimSpace(s.Item) == "" || strings.TrimSpace(s.Reason) == "" {
 			return r, fmt.Errorf("skipped %d has no item or reason", i)
+		}
+	}
+	for i, rp := range r.Replies {
+		if strings.TrimSpace(rp.Path) == "" || rp.Line <= 0 || strings.TrimSpace(rp.Body) == "" {
+			return r, fmt.Errorf("reply %d has no path, line or body", i)
 		}
 	}
 	for _, d := range r.Delete {
@@ -143,11 +156,16 @@ commit と push はプログラムが行います。
 
 `+"```json"+`
 {
-  "fixed": ["直した指摘の path:line と、何をどう直したか（日本語）"],
-  "skipped": [{"item": "直さなかった指摘の path:line か要約", "reason": "理由（日本語）"}],
+  "replies": [{"path": "行コメントの path", "line": 行コメントの line（数値）, "body": "そのスレッドへの返信（日本語）"}],
+  "fixed": ["行コメントでない指摘（レビューの本文）のうち、直したものと何をどう直したか（日本語）"],
+  "skipped": [{"item": "行コメントでない指摘のうち、直さなかったものの要約", "reason": "理由（日本語）"}],
   "delete": ["消してほしいファイルの、ワークスペースからの相対パス"]
 }
 `+"```"+`
+
+- "replies" には、下の「直す指摘」の行コメント（--- path:line by ...）ごとに 1 つ、直したならどう直したか、直さないなら理由を 1〜2 文で書く。path と line は見出しの値をそのまま写す。プログラムが元のスレッドに返信として投稿する
+- 行コメントへの対応は "replies" にだけ書き、"fixed" "skipped" には書かない（PR のコメントを短く保つため）
+- どれも、なければ []
 
 ファイルを消したいときは Write で空にせず、"delete" に書く（なければ []）。消すのはプログラムで、%[2]s の外の相対パスだけ書ける。
 

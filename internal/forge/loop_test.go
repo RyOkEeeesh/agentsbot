@@ -54,3 +54,32 @@ func TestRequestReview(t *testing.T) {
 		t.Errorf("reviewers = %v", got.Reviewers)
 	}
 }
+
+func TestReplyComment(t *testing.T) {
+	var got []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/repos/kaji-dev/r/pulls/3/reviews/9/comments" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		var m map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			t.Error(err)
+		}
+		got = append(got, m)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer srv.Close()
+	f := NewForgejo(srv.URL, "t", srv.Client())
+	for _, c := range []PastComment{{Path: "a.go", Line: 3}, {Path: "b.go", Line: 7, Old: true}} {
+		if err := f.ReplyComment(context.Background(), fixRef, 9, c, "返信"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []map[string]any{
+		{"path": "a.go", "body": "返信", "new_position": float64(3)},
+		{"path": "b.go", "body": "返信", "old_position": float64(7)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("bodies = %v", got)
+	}
+}

@@ -80,6 +80,7 @@ type Review struct {
 
 // PastReview は PR に投稿済みのレビュー。
 type PastReview struct {
+	ID                            int64
 	Author, State, CommitID, Body string
 	Comments                      []PastComment
 }
@@ -88,6 +89,7 @@ type PastReview struct {
 type PastComment struct {
 	Author, Path, Body string
 	Line               int
+	Old                bool // Line が旧ファイル側の行番号
 	Resolved           bool
 }
 

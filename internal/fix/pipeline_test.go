@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -24,6 +25,16 @@ type fakeForge struct {
 	existing    []forge.Comment // ListComments が返す、前からあるコメント
 	reviewReq   []string
 	commentsErr error
+	replies     []string // "reviewID path:line body"
+	replyErr    error    // ReplyComment が返すエラー
+}
+
+func (f *fakeForge) ReplyComment(_ context.Context, _ forge.PRRef, reviewID int64, c forge.PastComment, body string) error {
+	if f.replyErr != nil {
+		return f.replyErr
+	}
+	f.replies = append(f.replies, fmt.Sprintf("%d %s:%d %s", reviewID, c.Path, c.Line, body))
+	return nil
 }
 
 func (f *fakeForge) ListComments(context.Context, forge.PRRef) ([]forge.Comment, error) {
@@ -445,5 +456,49 @@ func TestHumanRequestWithoutPushStillRequestsReview(t *testing.T) {
 				t.Errorf("comments=%q", f.comments)
 			}
 		})
+	}
+}
+
+// 返信は同じ path:line の一番新しい未解消のスレッドに付け、付けられなかった分（未知の path:line や API エラー）は PR のコメントに書く。push しなかったときは付けない。
+func TestRepliesGoToLatestThread(t *testing.T) {
+	reviews := []forge.PastReview{
+		{ID: 1, Author: "reviewer", State: "REQUEST_CHANGES", Comments: []forge.PastComment{{Path: "a.go", Line: 3, Body: "古い"}}},
+		{ID: 2, Author: "reviewer", State: "REQUEST_CHANGES", Comments: []forge.PastComment{{Path: "a.go", Line: 3, Body: "新しい"}}},
+	}
+	change := goodChange
+	change.Result.Replies = []Reply{{Path: "a.go", Line: 3, Body: "直した"}, {Path: "x.go", Line: 1, Body: "?"}}
+
+	f := &fakeForge{prs: []forge.PullRequest{openPR}, reviews: reviews}
+	run(t, f, &fakeAgent{change: change}, context.Background())
+	if want := []string{"2 a.go:3 直した"}; strings.Join(f.replies, "|") != strings.Join(want, "|") {
+		t.Errorf("replies = %q", f.replies)
+	}
+	// 返信したものはコメントに書かず、付けられなかったものだけ書く
+	if c := f.comments[0]; strings.Contains(c, "a.go:3: 直した") || !strings.Contains(c, "x.go:1: ?") {
+		t.Errorf("comment = %q", c)
+	}
+
+	noCommit := change
+	noCommit.Commit = ""
+	f = &fakeForge{prs: []forge.PullRequest{openPR}, reviews: reviews}
+	run(t, f, &fakeAgent{change: noCommit}, context.Background())
+	if len(f.replies) != 1 {
+		t.Errorf("no commit: replies = %q", f.replies)
+	}
+
+	f = &fakeForge{prs: []forge.PullRequest{openPR}, reviews: reviews}
+	runWith(t, f, &fakeAgent{change: change}, &fakePusher{err: errors.New("rejected")}, context.Background())
+	if len(f.replies) != 0 {
+		t.Errorf("push failed: replies = %q", f.replies)
+	}
+
+	// ReplyComment が失敗したら PR のコメントに残す
+	f = &fakeForge{prs: []forge.PullRequest{openPR}, reviews: reviews, replyErr: errors.New("api down")}
+	run(t, f, &fakeAgent{change: change}, context.Background())
+	if len(f.replies) != 0 {
+		t.Errorf("reply error: replies = %q", f.replies)
+	}
+	if len(f.comments) == 0 || !strings.Contains(f.comments[0], "a.go:3: 直した") {
+		t.Errorf("reply error: comments = %q", f.comments)
 	}
 }

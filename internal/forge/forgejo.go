@@ -215,7 +215,7 @@ func (f *Forgejo) ListReviews(ctx context.Context, ref PRRef) ([]PastReview, err
 			if r.State == "PENDING" || r.State == "REQUEST_REVIEW" {
 				continue
 			}
-			past := PastReview{Author: r.User.Login, State: r.State, CommitID: r.CommitID, Body: r.Body}
+			past := PastReview{ID: r.ID, Author: r.User.Login, State: r.State, CommitID: r.CommitID, Body: r.Body}
 			if r.CommentsCount > 0 {
 				var comments []struct {
 					Path             string       `json:"path"`
@@ -229,11 +229,11 @@ func (f *Forgejo) ListReviews(ctx context.Context, ref PRRef) ([]PastReview, err
 					return nil, err
 				}
 				for _, c := range comments {
-					line := c.Position
+					line, old := c.Position, false
 					if line == 0 {
-						line = c.OriginalPosition
+						line, old = c.OriginalPosition, true
 					}
-					past.Comments = append(past.Comments, PastComment{Author: c.User.Login, Path: c.Path, Body: c.Body, Line: line, Resolved: c.Resolver != nil})
+					past.Comments = append(past.Comments, PastComment{Author: c.User.Login, Path: c.Path, Body: c.Body, Line: line, Old: old, Resolved: c.Resolver != nil})
 				}
 			}
 			reviews = append(reviews, past)
@@ -279,6 +279,17 @@ func (f *Forgejo) PostReview(ctx context.Context, ref PRRef, review Review) erro
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.Body.Close()
+}
+
+// ReplyComment は reviewID のレビューの path:line の行コメントのスレッドに返信する（Web の「返信」と同じ）。
+func (f *Forgejo) ReplyComment(ctx context.Context, ref PRRef, reviewID int64, c PastComment, body string) error {
+	req := map[string]any{"path": c.Path, "body": body}
+	if c.Old {
+		req["old_position"] = c.Line
+	} else {
+		req["new_position"] = c.Line
+	}
+	return f.send(ctx, http.MethodPost, fmt.Sprintf("%s/reviews/%d/comments", f.repoPath(ref), reviewID), req)
 }
 
 func (f *Forgejo) issuePath(ref PRRef) string {

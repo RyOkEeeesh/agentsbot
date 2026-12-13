@@ -129,11 +129,11 @@ func TestForgejoListReviews(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []PastReview{
-		{Author: "reviewer", State: "REQUEST_CHANGES", CommitID: "c1", Body: "総評", Comments: []PastComment{
+		{ID: 1, Author: "reviewer", State: "REQUEST_CHANGES", CommitID: "c1", Body: "総評", Comments: []PastComment{
 			{Author: "reviewer", Path: "a.go", Body: "x", Line: 3},
-			{Author: "u", Path: "a.go", Body: "y", Line: 7, Resolved: true},
+			{Author: "u", Path: "a.go", Body: "y", Line: 7, Old: true, Resolved: true},
 		}},
-		{State: "COMMENT", Body: "b4"},
+		{ID: 4, State: "COMMENT", Body: "b4"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("reviews = %+v", got)
