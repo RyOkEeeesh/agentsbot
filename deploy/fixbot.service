@@ -12,6 +12,8 @@ Environment=FIXBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
 Environment=FIXBOT_CLAUDE_BIN=%h/.local/bin/claude
 Environment=FIXBOT_MODEL=sonnet
 Environment=FIXBOT_FALLBACK_MODEL=gemini-4-hydrogen
+# push 前の確認（.fixbot-check）で pnpm・node などを mise から使う
+Environment=PATH=%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:%h/.local/state/fixbot/fixbot.log

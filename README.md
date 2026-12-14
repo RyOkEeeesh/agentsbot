@@ -300,6 +300,21 @@ PR の担当者に `fixer`（`FIXBOT_FIXER`。kaji-dev では `agent`）を追�
 - push しないとき: 変更がない、`.forgejo/` `.gitea/` `.github/` `.claude/` `.mcp.json` や agy の設定フォルダを変更した、修正の間に head が動いた（人の push を優先し、やり直さない）
 - 修正中に別の人を担当者に足しても、実行中の修正は止めない
 
+### push 前の確認（`.fixbot-check`）
+
+リポジトリのルートに `.fixbot-check` を置くと、エージェントが直したあと commit・push の前に、そのコマンドをワークスペースで順に走らせる（1 行 1 コマンド、`sh -c`。`#` と空行は無視）。
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm typecheck
+```
+
+- 落ちたら出力（末尾 8KB）を `.fix/check.log` に書いて同じワークスペースのエージェントに直させ、確認し直す。2 回直させても通らなければ push せず、出力を PR にコメントする
+- `.fixbot-check` は PR の **base 側**から読む（PR やエージェントはコマンドを書き換えられない）。なければ確認しない。エージェントが何も変えなかったときも走らせない
+- 環境変数は `PATH`・`HOME`・`CI=1` だけ渡す（fixbot のトークンは見せない）。ただし PR のコード（設定ファイルや依存パッケージ）は orca ユーザーの権限で動く。private で PR を書くのが身内だけなので受け入れている
+- 確認コマンドが作った・変えたファイルは commit に入れない（ignore されたもの、`node_modules` などは残す）
+- 時間はエージェントと合わせて `FIXBOT_TIMEOUT` の中に収める
+
 ### 設定（環境変数）
 
 | 変数 | 既定 | 内容 |

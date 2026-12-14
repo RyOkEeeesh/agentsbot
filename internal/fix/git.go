@@ -62,6 +62,25 @@ func (g Git) Commit(ctx context.Context, author, email, msg string) (string, []s
 	return strings.TrimSpace(string(sha)), files, nil
 }
 
+// Stage は .fix を除いた変更を index に載せ、変更があるかを返す。確認コマンドが書いたファイルを Restore で消せるようにする。
+func (g Git) Stage(ctx context.Context) (bool, error) {
+	if _, err := g.run(ctx, nil, "add", "-A", "--", ".", ":(exclude)"+Dir); err != nil {
+		return false, err
+	}
+	out, err := g.run(ctx, nil, "diff", "--cached", "--name-only", "-z")
+	return len(out) > 0, err
+}
+
+// Restore は作業ツリーを index に戻す（確認コマンドが変えた・作ったファイルを commit に入れない）。
+// ignore されたもの（node_modules など）は、やり直しの確認で使うので残す。
+func (g Git) Restore(ctx context.Context) error {
+	if _, err := g.run(ctx, nil, "checkout", "--", ".", ":(exclude)"+Dir); err != nil {
+		return err
+	}
+	_, err := g.run(ctx, nil, "clean", "-fdq", "--", ".", ":(exclude)"+Dir)
+	return err
+}
+
 // Push は sha を url の branch に push する。force はしないので、branch が sha の親から動いていれば拒否される。
 func (g Git) Push(ctx context.Context, url, login, token, sha, branch string) error {
 	args, env := g.pushCommand(url, login, token, sha, branch)

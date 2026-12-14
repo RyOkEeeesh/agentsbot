@@ -70,7 +70,7 @@ func TestParseResult(t *testing.T) {
 		"not json":        `fixed`,
 		"delete ..":       `{"fixed":[],"skipped":[],"delete":["../x"]}`,
 		"reply no path":   `{"fixed":[],"skipped":[],"replies":[{"path":" ","line":3,"body":"x"}]}`,
-		"reply no line":  `{"fixed":[],"skipped":[],"replies":[{"path":"a.go","line":0,"body":"x"}]}`,
+		"reply no line":   `{"fixed":[],"skipped":[],"replies":[{"path":"a.go","line":0,"body":"x"}]}`,
 		"reply no body":   `{"fixed":[],"skipped":[],"replies":[{"path":"a.go","line":3,"body":" "}]}`,
 		"delete abs":      `{"fixed":[],"skipped":[],"delete":["/etc/passwd"]}`,
 		"delete .fix":     `{"fixed":[],"skipped":[],"delete":[".fix/input.md"]}`,
@@ -166,7 +166,7 @@ func TestFallbackAgent(t *testing.T) {
 	t.Run("primary succeeds", func(t *testing.T) {
 		p, fb := &fakeAgent{change: goodChange}, &fakeAgent{change: fallbackChange}
 		fa := &FallbackAgent{Primary: p, Fallback: fb}
-		ch, err := fa.Fix(context.Background(), openPR, "in")
+		ch, err := fa.Fix(context.Background(), openPR, "in", nil)
 		if err != nil || ch.Commit != goodChange.Commit || fb.calls != 0 {
 			t.Errorf("ch=%+v err=%v fb.calls=%d", ch, err, fb.calls)
 		}
@@ -176,7 +176,7 @@ func TestFallbackAgent(t *testing.T) {
 		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{change: fallbackChange}
 		var log bytes.Buffer
 		fa := &FallbackAgent{Primary: p, Fallback: fb, Log: slog.New(slog.NewTextHandler(&log, nil))}
-		ch, err := fa.Fix(context.Background(), openPR, "in")
+		ch, err := fa.Fix(context.Background(), openPR, "in", nil)
 		if err != nil || ch.Commit != fallbackChange.Commit || p.calls != 1 || fb.calls != 1 {
 			t.Fatalf("ch=%+v err=%v p=%d fb=%d", ch, err, p.calls, fb.calls)
 		}
@@ -194,7 +194,7 @@ func TestFallbackAgent(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				p, fb := &fakeAgent{err: err}, &fakeAgent{change: fallbackChange}
 				fa := &FallbackAgent{Primary: p, Fallback: fb}
-				if _, got := fa.Fix(context.Background(), openPR, "in"); !errors.Is(got, err) || fb.calls != 0 {
+				if _, got := fa.Fix(context.Background(), openPR, "in", nil); !errors.Is(got, err) || fb.calls != 0 {
 					t.Errorf("got=%v fb.calls=%d", got, fb.calls)
 				}
 			})
@@ -206,7 +206,7 @@ func TestFallbackAgent(t *testing.T) {
 		cancel()
 		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{change: fallbackChange}
 		fa := &FallbackAgent{Primary: p, Fallback: fb}
-		if _, err := fa.Fix(ctx, openPR, "in"); !errors.Is(err, runner.ErrNoResult) || fb.calls != 0 {
+		if _, err := fa.Fix(ctx, openPR, "in", nil); !errors.Is(err, runner.ErrNoResult) || fb.calls != 0 {
 			t.Errorf("err=%v fb.calls=%d", err, fb.calls)
 		}
 	})
@@ -215,7 +215,7 @@ func TestFallbackAgent(t *testing.T) {
 		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{err: Refusal{Reason: "PR に `.agents` がある"}}
 		fa := &FallbackAgent{Primary: p, Fallback: fb}
 		var ref Refusal
-		if _, err := fa.Fix(context.Background(), openPR, "in"); !errors.As(err, &ref) || ref.Reason != "PR に `.agents` がある" {
+		if _, err := fa.Fix(context.Background(), openPR, "in", nil); !errors.As(err, &ref) || ref.Reason != "PR に `.agents` がある" {
 			t.Errorf("err = %v", err)
 		}
 	})
@@ -223,7 +223,7 @@ func TestFallbackAgent(t *testing.T) {
 	t.Run("combines error when fallback also fails", func(t *testing.T) {
 		p, fb := &fakeAgent{err: noResultErr}, &fakeAgent{err: errors.New("agy broke")}
 		fa := &FallbackAgent{Primary: p, Fallback: fb}
-		_, err := fa.Fix(context.Background(), openPR, "in")
+		_, err := fa.Fix(context.Background(), openPR, "in", nil)
 		if err == nil || !strings.Contains(err.Error(), "exit 1") || !strings.Contains(err.Error(), "agy broke") {
 			t.Errorf("err = %v", err)
 		}

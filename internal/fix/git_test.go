@@ -161,3 +161,41 @@ func TestPushDoesNotPutTokenInArgs(t *testing.T) {
 		t.Errorf("no auth header in env: %v", env)
 	}
 }
+
+func TestStageRestore(t *testing.T) {
+	r := newRepo(t)
+	ctx := context.Background()
+	if changed, err := r.g.Stage(ctx); err != nil || changed {
+		t.Fatalf("no changes: changed=%v err=%v", changed, err)
+	}
+	// エージェントの変更
+	os.WriteFile(filepath.Join(r.wt, "a.go"), []byte("package a // fixed\n"), 0o644)
+	os.WriteFile(filepath.Join(r.wt, "new.go"), []byte("package a\n"), 0o644)
+	os.MkdirAll(filepath.Join(r.wt, ".fix"), 0o755)
+	os.WriteFile(filepath.Join(r.wt, ".fix", "check.log"), []byte("x"), 0o644)
+	if changed, err := r.g.Stage(ctx); err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	// 確認コマンドが書いたもの
+	os.WriteFile(filepath.Join(r.wt, "a.go"), []byte("package a // formatted\n"), 0o644)
+	os.MkdirAll(filepath.Join(r.wt, "gen"), 0o755)
+	os.WriteFile(filepath.Join(r.wt, "gen", "out.js"), []byte("x"), 0o644)
+	if err := r.g.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(r.wt, "a.go")); string(b) != "package a // fixed\n" {
+		t.Errorf("a.go = %q", b)
+	}
+	for _, p := range []string{"new.go", ".fix/check.log"} {
+		if _, err := os.Stat(filepath.Join(r.wt, p)); err != nil {
+			t.Errorf("%s removed: %v", p, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(r.wt, "gen")); err == nil {
+		t.Error("gen/ is left")
+	}
+	_, files := r.commit(t)
+	if !reflect.DeepEqual(files, []string{"a.go", "new.go"}) {
+		t.Errorf("files = %v", files)
+	}
+}

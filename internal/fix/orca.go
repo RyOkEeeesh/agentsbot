@@ -39,15 +39,15 @@ type FallbackAgent struct {
 	Log      *slog.Logger
 }
 
-func (f *FallbackAgent) Fix(ctx context.Context, pr forge.PullRequest, input string) (Change, error) {
-	ch, err := f.Primary.Fix(ctx, pr, input)
+func (f *FallbackAgent) Fix(ctx context.Context, pr forge.PullRequest, input string, check []string) (Change, error) {
+	ch, err := f.Primary.Fix(ctx, pr, input, check)
 	if err == nil || f.Fallback == nil || ctx.Err() != nil || !errors.Is(err, runner.ErrNoResult) {
 		return ch, err
 	}
 	if f.Log != nil {
 		f.Log.Warn("primary agent stopped without result, falling back", "pr", pr.Ref, "err", err)
 	}
-	ch, err2 := f.Fallback.Fix(ctx, pr, input)
+	ch, err2 := f.Fallback.Fix(ctx, pr, input, check)
 	if err2 != nil {
 		var refusal Refusal
 		if errors.As(err2, &refusal) || ctx.Err() != nil {
@@ -69,7 +69,8 @@ func claudeCommand(bin, model, prompt string) string {
 }
 
 // Fix は PR の head でワークスペースを作り、エージェントに直させて commit する。push はしない。
-func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string) (Change, error) {
+// check があれば commit の前に走らせ、落ちたら出力を渡して maxCheckRetries 回まで直させる。通らなければ Refusal を返す。
+func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string, check []string) (Change, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Orca.Timeout)
 	defer cancel()
 	prefix := "fix"
@@ -109,28 +110,88 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string)
 		return Change{}, err
 	}
 	exit := filepath.Join(ws.Path, ExitFile)
-	if a.Claude != "" {
-		if err := a.Orca.LaunchCommand(ctx, ws.Path, "fix", runner.WithExitFile(claudeCommand(a.Claude, a.Model, Prompt), exit)); err != nil {
+	var dones []func() // agy の設定の一時ファイルを、エージェントが終わる Fix の最後に消す
+	defer func() {
+		for _, d := range dones {
+			d()
+		}
+	}()
+	launch := func(prompt string) error {
+		if a.Claude != "" {
+			return a.Orca.LaunchCommand(ctx, ws.Path, "fix", runner.WithExitFile(claudeCommand(a.Claude, a.Model, prompt), exit))
+		}
+		done, err := a.Orca.Launch(ctx, ws.Path, "fix", prompt, exit)
+		if err == nil {
+			dones = append(dones, done)
+		}
+		return err
+	}
+	var res Result
+	wait := func() error {
+		return a.Orca.Wait(ctx, filepath.Join(ws.Path, ResultFile), exit, func(data []byte) (err error) {
+			res, err = ParseResult(data)
+			return err
+		})
+	}
+	if err := launch(Prompt); err != nil {
+		return Change{}, err
+	}
+	if err := wait(); err != nil {
+		return Change{}, err
+	}
+	g := Git{GitDir: gitDir, WorkTree: ws.Path}
+	for retry := 0; ; retry++ {
+		if err := removeFiles(ws.Path, res.Delete); err != nil {
 			return Change{}, err
 		}
-	} else {
-		done, err := a.Orca.Launch(ctx, ws.Path, "fix", Prompt, exit)
+		if len(check) == 0 {
+			break
+		}
+		changed, err := g.Stage(ctx)
 		if err != nil {
 			return Change{}, err
 		}
-		defer done()
+		if !changed {
+			break
+		}
+		out, ok, err := runCheck(ctx, ws.Path, check)
+		if err != nil {
+			return Change{}, err
+		}
+		if err := g.Restore(ctx); err != nil {
+			return Change{}, err
+		}
+		if ok {
+			break
+		}
+		if retry == maxCheckRetries {
+			body := strings.TrimSpace(out)
+			fence := runner.FenceFor(body)
+			return Change{}, Refusal{Reason: fmt.Sprintf("直したあとの確認（`%s`）が %d 回直させても通らないので、push しませんでした。\n\n%s\n%s\n%s", CheckFile, maxCheckRetries, fence, body, fence)}
+		}
+		if err := os.WriteFile(filepath.Join(ws.Path, CheckLog), []byte(out), 0o644); err != nil {
+			return Change{}, err
+		}
+		if err := os.Rename(filepath.Join(ws.Path, ResultFile), filepath.Join(ws.Path, PrevResultFile)); err != nil {
+			return Change{}, err
+		}
+		a.Orca.Log.Info("check failed, asking agent to fix", "pr", pr.Ref, "retry", retry+1)
+		// エージェントは結果を書いたあともしばらく動いている。終わる（終了コードが書かれる）のを待ってから消す。
+		// 先に消すと、前の終了コードが後から書かれ、やり直しの Wait が結果を待たずに諦める
+		if err := waitFile(ctx, exit, a.Orca.Poll); err != nil {
+			return Change{}, err
+		}
+		if err := os.Remove(exit); err != nil {
+			return Change{}, err
+		}
+		if err := launch(RetryPrompt); err != nil {
+			return Change{}, err
+		}
+		if err := wait(); err != nil {
+			return Change{}, err
+		}
 	}
-	var res Result
-	if err := a.Orca.Wait(ctx, filepath.Join(ws.Path, ResultFile), exit, func(data []byte) (err error) {
-		res, err = ParseResult(data)
-		return err
-	}); err != nil {
-		return Change{}, err
-	}
-	if err := removeFiles(ws.Path, res.Delete); err != nil {
-		return Change{}, err
-	}
-	sha, files, err := Git{GitDir: gitDir, WorkTree: ws.Path}.Commit(ctx, a.Author, a.Email, commitMessage(res))
+	sha, files, err := g.Commit(ctx, a.Author, a.Email, commitMessage(res))
 	if err != nil {
 		return Change{}, err
 	}

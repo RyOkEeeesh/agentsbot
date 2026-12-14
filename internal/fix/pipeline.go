@@ -21,6 +21,7 @@ type Forge interface {
 	ListComments(ctx context.Context, ref forge.PRRef) ([]forge.Comment, error)
 	RequestReview(ctx context.Context, ref forge.PRRef, login string) error
 	ReplyComment(ctx context.Context, ref forge.PRRef, reviewID int64, c forge.PastComment, body string) error
+	GetFile(ctx context.Context, ref forge.PRRef, commit, path string) ([]byte, error)
 }
 
 // maxAutoRounds は、reviewer bot の変更要求で自動に直す回数の上限（1 つの PR につき）。人の変更要求は数えない。
@@ -31,7 +32,8 @@ const autoMark = "<!-- fixbot:auto -->"
 
 // Agent はワークスペースで修正させ、commit まで済ませる。
 type Agent interface {
-	Fix(ctx context.Context, pr forge.PullRequest, input string) (Change, error)
+	// check は push の前に走らせる確認コマンド（CheckFile）。空なら確認しない。
+	Fix(ctx context.Context, pr forge.PullRequest, input string, check []string) (Change, error)
 }
 
 // Pusher は commit を PR の head ブランチに push する。
@@ -156,8 +158,18 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 		return "直す指摘がありません（未解消の行コメントも、変更要求の本文もありません）。", false
 	}
 
-	log.Info("fix started", "head", pr.HeadSHA, "reviews", len(pending))
-	change, err := p.Agent.Fix(ctx, pr, Input(pr, pending))
+	// base 側から読むので、PR やエージェントは確認コマンドを書き換えられない
+	var check []string
+	data, err := p.Forge.GetFile(ctx, pr.Ref, pr.BaseSHA, CheckFile)
+	switch {
+	case err == nil:
+		check = ParseCheck(data)
+	case !errors.Is(err, forge.ErrNotFound):
+		return p.failed(ctx, log, CheckFile+" を読めませんでした", err), false
+	}
+
+	log.Info("fix started", "head", pr.HeadSHA, "reviews", len(pending), "checks", len(check))
+	change, err := p.Agent.Fix(ctx, pr, Input(pr, pending), check)
 	var refusal Refusal
 	if errors.As(err, &refusal) {
 		return refusal.Reason, false

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -25,8 +26,20 @@ type fakeForge struct {
 	existing    []forge.Comment // ListComments が返す、前からあるコメント
 	reviewReq   []string
 	commentsErr error
-	replies     []string // "reviewID path:line body"
-	replyErr    error    // ReplyComment が返すエラー
+	replies     []string          // "reviewID path:line body"
+	replyErr    error             // ReplyComment が返すエラー
+	files       map[string]string // GetFile が返す "commit:path" の中身。なければ ErrNotFound
+	fileErr     error
+}
+
+func (f *fakeForge) GetFile(_ context.Context, _ forge.PRRef, commit, path string) ([]byte, error) {
+	if f.fileErr != nil {
+		return nil, f.fileErr
+	}
+	if s, ok := f.files[commit+":"+path]; ok {
+		return []byte(s), nil
+	}
+	return nil, forge.ErrNotFound
 }
 
 func (f *fakeForge) ReplyComment(_ context.Context, _ forge.PRRef, reviewID int64, c forge.PastComment, body string) error {
@@ -77,10 +90,12 @@ type fakeAgent struct {
 	err    error
 	wait   bool // ctx が終わるまで待ってから ctx.Err() を返す
 	calls  int
+	check  []string // 渡された確認コマンド
 }
 
-func (a *fakeAgent) Fix(ctx context.Context, _ forge.PullRequest, _ string) (Change, error) {
+func (a *fakeAgent) Fix(ctx context.Context, _ forge.PullRequest, _ string, check []string) (Change, error) {
 	a.calls++
+	a.check = check
 	if a.wait {
 		<-ctx.Done()
 		return Change{}, ctx.Err()
@@ -501,4 +516,34 @@ func TestRepliesGoToLatestThread(t *testing.T) {
 	if len(f.comments) == 0 || !strings.Contains(f.comments[0], "a.go:3: 直した") {
 		t.Errorf("reply error: comments = %q", f.comments)
 	}
+}
+
+func TestCheckFromBase(t *testing.T) {
+	pr := openPR
+	pr.BaseSHA = "b1"
+	t.Run("read from base", func(t *testing.T) {
+		f := &fakeForge{prs: []forge.PullRequest{pr}, reviews: pendingReview,
+			files: map[string]string{"b1:" + CheckFile: "# 型\npnpm astro check\n", "h1:" + CheckFile: "rm -rf /"}}
+		a := &fakeAgent{change: goodChange}
+		run(t, f, a, context.Background())
+		if !reflect.DeepEqual(a.check, []string{"pnpm astro check"}) {
+			t.Errorf("check = %q", a.check)
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		f := &fakeForge{prs: []forge.PullRequest{pr}, reviews: pendingReview}
+		a := &fakeAgent{change: goodChange}
+		run(t, f, a, context.Background())
+		if a.calls != 1 || a.check != nil {
+			t.Errorf("calls=%d check=%q", a.calls, a.check)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		f := &fakeForge{prs: []forge.PullRequest{pr}, reviews: pendingReview, fileErr: errors.New("api down")}
+		a := &fakeAgent{change: goodChange}
+		p := run(t, f, a, context.Background())
+		if a.calls != 0 || len(p.pushed) != 0 || len(f.comments) != 1 || !strings.Contains(f.comments[0], CheckFile) {
+			t.Errorf("agent=%d push=%v comments=%q", a.calls, p.pushed, f.comments)
+		}
+	})
 }
