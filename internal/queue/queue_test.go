@@ -135,3 +135,137 @@ func TestQueueRunPendingOnStop(t *testing.T) {
 		t.Error("pending job b was not called with a stopped context")
 	}
 }
+
+// 別のキーは Workers 本まで並列に走り、同じキーは同時に走らない。
+func TestQueueRunsInParallelUpToWorkers(t *testing.T) {
+	q := New()
+	q.Workers = 2
+	q.NoCancel = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	cur, peak := 0, 0
+	byKey := map[string]int{}
+	var wg sync.WaitGroup
+	wg.Add(4)
+	aStarted := make(chan struct{})
+	var once sync.Once
+	job := func(key string) Job {
+		return func(context.Context) {
+			defer wg.Done()
+			if key == "a" {
+				once.Do(func() { close(aStarted) })
+			}
+			mu.Lock()
+			cur++
+			byKey[key]++
+			peak = max(peak, cur)
+			if byKey[key] > 1 {
+				t.Errorf("key %s ran concurrently", key)
+			}
+			mu.Unlock()
+			time.Sleep(30 * time.Millisecond)
+			mu.Lock()
+			cur--
+			byKey[key]--
+			mu.Unlock()
+		}
+	}
+	for _, k := range []string{"a", "b", "c"} {
+		q.Submit(k, job(k))
+	}
+	go q.Run(ctx)
+	<-aStarted
+	q.Submit("a", job("a")) // a は実行中なので、終わるまで待つ
+	wg.Wait()
+	if peak != 2 {
+		t.Errorf("peak concurrency = %d, want 2", peak)
+	}
+}
+
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for %s", what)
+	}
+}
+
+// Workers > 1 かつ NoCancel = false のとき、再投入したキーだけがキャンセルされ、別のキーは止まらない。
+func TestQueueParallelCancelsOnlySameKey(t *testing.T) {
+	q := New()
+	q.Workers = 2
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	aStarted, bStarted := make(chan struct{}), make(chan struct{})
+	aCanceled, a2Ran := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	bErr := make(chan error, 1)
+
+	q.Submit("a", func(jc context.Context) {
+		close(aStarted)
+		<-jc.Done()
+		close(aCanceled)
+	})
+	q.Submit("b", func(jc context.Context) {
+		close(bStarted)
+		<-release
+		bErr <- jc.Err()
+	})
+	go q.Run(ctx)
+	waitFor(t, aStarted, "a start")
+	waitFor(t, bStarted, "b start")
+
+	q.Submit("a", func(context.Context) { close(a2Ran) })
+	waitFor(t, aCanceled, "a cancel")
+	waitFor(t, a2Ran, "second a")
+
+	close(release)
+	if err := <-bErr; err != nil {
+		t.Errorf("b was canceled: %v", err)
+	}
+}
+
+// 実行中のキーの待機分は、後から来た別のキーを追い越されても、空きワーカーで別のキーが先に走る。
+func TestQueueSkipsRunningKeyAndRunsLaterKey(t *testing.T) {
+	q := New()
+	q.Workers = 2
+	q.NoCancel = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	aStarted, cRan := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+	rec := func(s string) {
+		mu.Lock()
+		order = append(order, s)
+		mu.Unlock()
+	}
+
+	q.Submit("a", func(context.Context) {
+		close(aStarted)
+		<-release
+		rec("a1")
+	})
+	go q.Run(ctx)
+	waitFor(t, aStarted, "a start")
+
+	a2Ran := make(chan struct{})
+	q.Submit("a", func(context.Context) { rec("a2"); close(a2Ran) }) // a 実行中なので待機
+	q.Submit("c", func(context.Context) { rec("c"); close(cRan) })
+
+	waitFor(t, cRan, "c run while a is running")
+	close(release)
+	waitFor(t, a2Ran, "second a")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 3 || order[0] != "c" || order[1] != "a1" || order[2] != "a2" {
+		t.Errorf("order = %v, want [c a1 a2]", order)
+	}
+}

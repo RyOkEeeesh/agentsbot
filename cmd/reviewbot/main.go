@@ -34,6 +34,7 @@ type config struct {
 	OrcaBin       string
 	Model         string
 	ReviewTimeout time.Duration
+	Workers       int
 }
 
 func loadConfig() (config, error) {
@@ -62,6 +63,9 @@ func loadConfig() (config, error) {
 	}
 	if c.ReviewTimeout, err = time.ParseDuration(getenv("REVIEWBOT_REVIEW_TIMEOUT", "20m")); err != nil || c.ReviewTimeout <= 0 {
 		return c, fmt.Errorf("REVIEWBOT_REVIEW_TIMEOUT: 正の時間（例: 20m）を指定してください")
+	}
+	if c.Workers, err = getint("REVIEWBOT_WORKERS", 1); err != nil {
+		return c, err
 	}
 	if c.ForgejoToken == "" {
 		return c, errors.New("REVIEWBOT_FORGEJO_TOKEN is required")
@@ -130,6 +134,7 @@ func run() error {
 	pl := pipeline.New(fc, runner.NewOrca(cfg.OrcaBin, cfg.Model, cfg.ReviewTimeout, log), log, cfg.Prep)
 	pl.Reviewer = cfg.Reviewer
 	q := queue.New()
+	q.Workers = cfg.Workers
 	queueDone := make(chan struct{})
 	go func() {
 		q.Run(ctx)

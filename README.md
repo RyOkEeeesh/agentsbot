@@ -19,7 +19,7 @@ internal/webhook/   署名検証・イベントの正規化（review_requested �
 internal/forge/     Forgejo クライアント（PR 取得・diff 取得・過去のレビュー取得・レビュー投稿）
 internal/prep/      diff の解析・除外・行番号付きの本文・サイズ上限
 internal/runner/    エージェントにレビューを頼み、結果の JSON を受け取る（Orca 経由）
-internal/queue/     ジョブの直列化（同じ PR の新しい依頼が来たら実行中のものをキャンセル）
+internal/queue/     ジョブの並列実行（別の PR は REVIEWBOT_WORKERS 本まで並列、同じ PR は直列。同じ PR の新しい依頼が来たら実行中のものをキャンセル）
 internal/pipeline/  1 件の依頼の処理（途中で head が動いたらやり直す）
 internal/fix/       修正 bot の処理（直す指摘の選び出し・commit・push 前の確認・push）
 ```
@@ -47,6 +47,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 | `REVIEWBOT_ORCA_BIN`       | `orca`                     | orca コマンド（systemd のユニットでは絶対パスを指定）   |
 | `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-4-hydrogen` |
 | `REVIEWBOT_REVIEW_TIMEOUT` | `20m`                      | 1 件のレビューにかけてよい時間                          |
+| `REVIEWBOT_WORKERS`        | `1`                        | 同時にレビューする PR の数（同じ PR は常に 1 件ずつ）。CPU に合わせて決める |
 | `REVIEWBOT_AUTO_AUTHORS`   | （空）                     | 依頼なしで、PR を開いた時点でレビューする作者のログイン名（カンマ区切り）。webhook に「Pull Request」イベントが要る |
 | `REVIEWBOT_EXCLUDE`        | （下の既定のパターン）     | 組み込みの除外パターン（カンマ区切り）。指定すると既定を置き換える。空文字なら既定では何も外さない |
 | `REVIEWBOT_MAX_DIFF_BYTES` | `204800`（200KB）          | 本文に載せる diff の上限（行番号付きの本文のバイト数）  |
