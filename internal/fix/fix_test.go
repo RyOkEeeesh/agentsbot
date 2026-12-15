@@ -63,23 +63,31 @@ func TestParseResult(t *testing.T) {
 		t.Errorf("Replies = %+v, want %+v", r.Replies, want)
 	}
 	for name, in := range map[string]string{
-		"unknown field":   `{"fixed":[],"skipped":[],"x":1}`,
-		"empty reason":    `{"fixed":[],"skipped":[{"item":"b.go:9","reason":" "}]}`,
-		"empty item":      `{"fixed":[],"skipped":[{"item":" ","reason":"r"}]}`,
-		"trailing":        `{"fixed":[],"skipped":[]} {}`,
-		"not json":        `fixed`,
-		"delete ..":       `{"fixed":[],"skipped":[],"delete":["../x"]}`,
-		"reply no path":   `{"fixed":[],"skipped":[],"replies":[{"path":" ","line":3,"body":"x"}]}`,
-		"reply no line":   `{"fixed":[],"skipped":[],"replies":[{"path":"a.go","line":0,"body":"x"}]}`,
-		"reply no body":   `{"fixed":[],"skipped":[],"replies":[{"path":"a.go","line":3,"body":" "}]}`,
-		"delete abs":      `{"fixed":[],"skipped":[],"delete":["/etc/passwd"]}`,
-		"delete .fix":     `{"fixed":[],"skipped":[],"delete":[".fix/input.md"]}`,
-		"delete dot":      `{"fixed":[],"skipped":[],"delete":["."]}`,
-		"delete .fix dir": `{"fixed":[],"skipped":[],"delete":[".fix"]}`,
+		"unknown field": `{"fixed":[],"skipped":[],"x":1}`,
+		"empty reason":  `{"fixed":[],"skipped":[{"item":"b.go:9","reason":" "}]}`,
+		"empty item":    `{"fixed":[],"skipped":[{"item":" ","reason":"r"}]}`,
+		"trailing":      `{"fixed":[],"skipped":[]} {}`,
+		"not json":      `fixed`,
+		"delete ..":     `{"fixed":[],"skipped":[],"delete":["../x"]}`,
+		"reply no path": `{"fixed":[],"skipped":[],"replies":[{"path":" ","line":3,"body":"x"}]}`,
+		"reply no line": `{"fixed":[],"skipped":[],"replies":[{"path":"a.go","line":0,"body":"x"}]}`,
+		"reply no body": `{"fixed":[],"skipped":[],"replies":[{"path":"a.go","line":3,"body":" "}]}`,
+		"delete abs":    `{"fixed":[],"skipped":[],"delete":["/etc/passwd"]}`,
+		"delete dot":    `{"fixed":[],"skipped":[],"delete":["."]}`,
 	} {
 		if _, err := ParseResult([]byte(in)); err == nil {
 			t.Errorf("%s: want error", name)
 		}
+	}
+}
+
+func TestParseResultDropsFixDirDelete(t *testing.T) {
+	r, err := ParseResult([]byte(`{"fixed":[],"skipped":[],"delete":[".fix/result.json.tmp","old.go",".fix"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(r.Delete, []string{"old.go"}) {
+		t.Errorf("Delete = %v, want [old.go]", r.Delete)
 	}
 }
 

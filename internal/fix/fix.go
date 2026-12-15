@@ -69,11 +69,17 @@ func ParseResult(data []byte) (Result, error) {
 			return r, fmt.Errorf("reply %d has no path, line or body", i)
 		}
 	}
+	// .fix の中は commit に入らない作業場所なので、消す依頼は失敗にせず捨てる（一時ファイルを書いたエージェントが頼んでくる）。
+	keep := r.Delete[:0]
 	for _, d := range r.Delete {
-		if !fs.ValidPath(d) || d == "." || d == Dir || strings.HasPrefix(d, Dir+"/") {
+		if !fs.ValidPath(d) || d == "." {
 			return r, fmt.Errorf("delete %q is not a path inside the workspace", d)
 		}
+		if d != Dir && !strings.HasPrefix(d, Dir+"/") {
+			keep = append(keep, d)
+		}
 	}
+	r.Delete = keep
 	return r, nil
 }
 
