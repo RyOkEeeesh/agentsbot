@@ -9,7 +9,7 @@ ExecStart=%h/.local/bin/reviewbot
 EnvironmentFile=%h/.config/reviewbot/env
 # レビューは Orca の端末で agy を動かす（orca CLI は PATH に入っていない）
 Environment=REVIEWBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
-Environment=REVIEWBOT_MODEL=gemini-4-hydrogen
+Environment=REVIEWBOT_MODEL=gemini-helium-high
 Restart=on-failure
 RestartSec=5
 # journal を読めない環境でも見られるよう、ログはファイルに出す（ディレクトリは先に作っておく）

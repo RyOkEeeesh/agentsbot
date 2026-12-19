@@ -45,7 +45,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 | `REVIEWBOT_REVIEWER`       | `reviewer`                 | 反応するレビュアーのログイン名                          |
 | `REVIEWBOT_LOG_LEVEL`      | `info`                     | `debug` にすると無視した webhook も記録する             |
 | `REVIEWBOT_ORCA_BIN`       | `orca`                     | orca コマンド（systemd のユニットでは絶対パスを指定）   |
-| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-4-hydrogen` |
+| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-helium-high` |
 | `REVIEWBOT_REVIEW_TIMEOUT` | `20m`                      | 1 件のレビューにかけてよい時間                          |
 | `REVIEWBOT_WORKERS`        | `1`                        | 同時にレビューする PR の数（同じ PR は常に 1 件ずつ）。CPU に合わせて決める |
 | `REVIEWBOT_AUTO_AUTHORS`   | （空）                     | 依頼なしで、PR を開いた時点でレビューする作者のログイン名（カンマ区切り）。webhook に「Pull Request」イベントが要る |
