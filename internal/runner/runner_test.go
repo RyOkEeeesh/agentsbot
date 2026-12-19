@@ -232,8 +232,8 @@ func TestOrcaReviewLogsBrokenResult(t *testing.T) {
 	var log bytes.Buffer
 	o := newTestOrca(f, time.Second)
 	o.Log = slog.New(slog.NewTextHandler(&log, nil))
-	if _, err := o.Review(context.Background(), req); err == nil {
-		t.Fatal("Review should fail")
+	if _, err := o.Review(context.Background(), req); !errors.Is(err, ErrBadResult) {
+		t.Fatalf("err = %v", err)
 	}
 	if got := log.String(); !strings.Contains(got, "壊れた結果") || strings.Contains(got, "末尾") {
 		t.Errorf("log = %s", got)

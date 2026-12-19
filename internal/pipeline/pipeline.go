@@ -64,6 +64,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 }
 
 func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) error {
+	badResult := false
 	for attempt := 1; ; attempt++ {
 		pr, err := p.Forge.GetPullRequest(ctx, ref)
 		if err != nil {
@@ -98,6 +99,12 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 
 		log.Info("review started", "head", pr.HeadSHA, "files", len(prepared.Files), "skipped", len(prepared.Skipped))
 		result, err := p.Runner.Review(ctx, runner.Request{PR: pr, Prepared: prepared, Past: past, Reviewer: p.Reviewer})
+		if errors.Is(err, runner.ErrBadResult) && !badResult {
+			badResult = true
+			attempt-- // head が動いたときのやり直しの回数には数えない
+			log.Warn("bad agent result, retrying", "err", err)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("run review: %w", err)
 		}

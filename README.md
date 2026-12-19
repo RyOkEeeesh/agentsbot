@@ -67,6 +67,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 - 観点は Claude Code の pr-review-toolkit に合わせる（バグ・型設計／エラー処理・セキュリティ／テスト／簡素化・ドキュメント）。指摘には 🔴 Critical / 🟡 Warning / 🔵 Suggestion を付ける。プロンプトは `internal/runner/runner.go` の `Input`
 - 🔴 / 🟡 / 🔵 のどれかがあれば `request_changes`（変更を要求）、指摘も未解消もなければ承認として投稿する
 - agy が結果を書かずに終わったら（起動の失敗も含む）、タイムアウトを待たずに失敗にする。終了はシェルが `.review/exit` に書く
+- 結果が読めなければ（JSON が壊れているなど）、1 回だけ最初からレビューし直す。2 回目も読めなければ失敗にする（ログに残るだけなので、人が再依頼する）
 - diff に出ていない行への指摘は行コメントにできないので、総評の後ろに書く
 - `orca agent launch` は権限の指定を渡せないので、`terminal create` でコマンドを実行している
 

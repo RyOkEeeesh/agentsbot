@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strconv"
@@ -67,11 +68,15 @@ func (f *fakeForge) PostReview(_ context.Context, _ forge.PRRef, r forge.Review)
 type fakeRunner struct {
 	result runner.Result
 	err    error
+	errs   []error // Review のたびに先頭から返す（尽きたら err）
 	got    []runner.Request
 }
 
 func (f *fakeRunner) Review(_ context.Context, req runner.Request) (runner.Result, error) {
 	f.got = append(f.got, req)
+	if n := len(f.got); n <= len(f.errs) {
+		return runner.Result{}, f.errs[n-1]
+	}
 	return f.result, f.err
 }
 
@@ -130,6 +135,29 @@ func TestRunnerFailureDoesNotPost(t *testing.T) {
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 	if len(ff.posted) != 0 || p.isDone("d1") {
 		t.Errorf("posted = %+v", ff.posted)
+	}
+}
+
+func TestRetriesBadResultOnce(t *testing.T) {
+	bad := fmt.Errorf("%w: decode result", runner.ErrBadResult)
+	for _, tt := range []struct {
+		name         string
+		errs         []error
+		runs, posted int
+	}{
+		{"2 回目で成功", []error{bad}, 2, 1},
+		{"2 回とも失敗", []error{bad, bad}, 2, 0},
+		{"ほかの失敗はやり直さない", []error{errors.New("agent did not finish")}, 1, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ff := &fakeForge{heads: []string{"h1"}}
+			fr := approve()
+			fr.errs = tt.errs
+			err := New(ff, fr, quiet(), prep.Options{}).run(context.Background(), ref, quiet())
+			if len(fr.got) != tt.runs || len(ff.posted) != tt.posted || (err == nil) != (tt.posted == 1) {
+				t.Errorf("runs = %d, posted = %d, err = %v", len(fr.got), len(ff.posted), err)
+			}
+		})
 	}
 }
 

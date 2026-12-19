@@ -88,8 +88,10 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	defer done()
 	var r Result
 	err = o.Wait(ctx, filepath.Join(wt, ResultFile), filepath.Join(wt, ExitFile), func(data []byte) (err error) {
-		r, err = ParseResult(data)
-		return err
+		if r, err = ParseResult(data); err != nil {
+			return fmt.Errorf("%w: %w", ErrBadResult, err)
+		}
+		return nil
 	})
 	return r, err
 }
@@ -188,6 +190,9 @@ func (o *Orca) LaunchCommand(ctx context.Context, wt, title, command string) err
 
 // ErrNoResult はエージェントが結果ファイルを書かずに終了したときのエラー。
 var ErrNoResult = errors.New("agent stopped without writing a result")
+
+// ErrBadResult はエージェントの書いた結果が読めなかった（JSON が壊れている、項目が足りない）ときのエラー。
+var ErrBadResult = errors.New("agent wrote a bad result")
 
 // Wait は結果ファイルが現れるまで待ち、parse に渡す。parse が続けて 2 回失敗したら諦める
 // （エージェントには tmp に書いてから mv するよう頼んでいるので、普通は書きかけを読まない）。
