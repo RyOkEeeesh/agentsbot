@@ -28,7 +28,8 @@ type fakeForge struct {
 	existing    []forge.Comment // ListComments が返す、前からあるコメント
 	reviewReq   []string
 	commentsErr error
-	replies     []string          // "reviewID path:line body"
+	commentFail int // 残りこの回数だけ CreateComment をエラーにする
+	replies    []string          // "reviewID path:line body"
 	replyErr    error             // ReplyComment が返すエラー
 	files       map[string]string // GetFile が返す "commit:path" の中身。なければ ErrNotFound
 	fileErr     error
@@ -75,6 +76,10 @@ func (f *fakeForge) ListReviews(context.Context, forge.PRRef) ([]forge.PastRevie
 func (f *fakeForge) CreateComment(ctx context.Context, _ forge.PRRef, body string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if f.commentFail > 0 {
+		f.commentFail--
+		return errors.New("api down")
 	}
 	f.comments = append(f.comments, body)
 	return nil
@@ -365,7 +370,7 @@ func TestRecheckBeforePush(t *testing.T) {
 func TestManualDoesNotRequestReview(t *testing.T) {
 	f := &fakeForge{prs: []forge.PullRequest{openPR}, reviews: pendingReview}
 	run(t, f, &fakeAgent{change: goodChange}, context.Background())
-	if len(f.reviewReq) != 0 || strings.Contains(f.comments[0], autoMark) {
+	if len(f.reviewReq) != 0 || strings.Contains(f.comments[0], "fixbot:auto") {
 		t.Errorf("reviewReq=%v comment=%q", f.reviewReq, f.comments[0])
 	}
 }
@@ -374,12 +379,13 @@ var notAssigned = with(func(p *forge.PullRequest) { p.Assignees = nil })
 
 func TestAutoPushesAndRequestsReview(t *testing.T) {
 	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview,
-		existing: []forge.Comment{{Author: "fixer", Body: "x " + autoMark}, {Author: "u", Body: autoMark}, {Author: "u", Body: autoMark}}}
+		existing: []forge.Comment{{Author: "fixer", Body: mark(1, "h1")}, {Author: "u", Body: mark(3, "h1")}}}
 	p := runEvent(t, f, &fakeAgent{change: goodChange}, &fakePusher{}, context.Background(), "Reviewer")
 	if len(p.pushed) != 1 || len(f.reviewReq) != 1 || f.reviewReq[0] != "Reviewer" {
 		t.Errorf("pushed=%v reviewReq=%v", p.pushed, f.reviewReq)
 	}
-	if len(f.comments) != 1 || !strings.Contains(f.comments[0], autoMark) {
+	// 次の回が続きから数えられるよう、push した commit を残す
+	if len(f.comments) != 1 || !strings.HasSuffix(f.comments[0], mark(2, "c1")) {
 		t.Errorf("comments=%q, want one with the auto mark", f.comments)
 	}
 	if len(f.unassign) != 0 {
@@ -400,7 +406,7 @@ func TestAutoWithoutPushDoesNotRequestReview(t *testing.T) {
 			if len(f.reviewReq) != 0 {
 				t.Errorf("reviewReq=%v", f.reviewReq)
 			}
-			if len(f.comments) != 1 || !strings.Contains(f.comments[0], autoMark) {
+			if len(f.comments) != 1 || !strings.HasSuffix(f.comments[0], mark(1, "h1")) {
 				t.Errorf("comments=%q", f.comments)
 			}
 		})
@@ -414,7 +420,7 @@ func TestAutoStopsAtLimit(t *testing.T) {
 	if a.calls != 0 || len(f.reviewReq) != 0 {
 		t.Errorf("agent=%d reviewReq=%v", a.calls, f.reviewReq)
 	}
-	if len(f.comments) != 1 || !strings.Contains(f.comments[0], "人に任せます") || strings.Contains(f.comments[0], autoMark) {
+	if len(f.comments) != 1 || !strings.Contains(f.comments[0], "人に任せます") || strings.Contains(f.comments[0], "fixbot:auto") {
 		t.Errorf("comments=%q", f.comments)
 	}
 }
@@ -431,12 +437,76 @@ func TestAutoCountErrorStops(t *testing.T) {
 	}
 }
 
+func mark(n int, head string) string { return fmt.Sprintf("\n"+autoMark+"\n", n, head) }
+
 func atLimit() []forge.Comment {
-	var existing []forge.Comment
-	for range maxAutoRounds {
-		existing = append(existing, forge.Comment{Author: "Fixer", Body: "直しました\n" + autoMark})
+	return []forge.Comment{{Author: "Fixer", Body: "直しました" + mark(maxAutoRounds, "h1")}, {Author: "Fixer", Body: "人に任せます"}}
+}
+
+// 続けて直した回数は最後の目印から数え、fixbot の自動の修正以外で head が動いていたら 0 に戻す。
+func TestAutoRounds(t *testing.T) {
+	fixer := func(bodies ...string) (out []forge.Comment) {
+		for _, b := range bodies {
+			out = append(out, forge.Comment{Author: "Fixer", Body: b})
+		}
+		return out
 	}
-	return existing
+	for name, tt := range map[string]struct {
+		comments []forge.Comment
+		want     int
+	}{
+		"none":                  {nil, 0},
+		"same head":             {atLimit(), 3},
+		"head moved":            {fixer(mark(3, "h0")), 0},
+		"last one wins":         {fixer(mark(3, "h0"), mark(1, "h1")), 1},
+		"old mark without head": {fixer("<!-- fixbot:auto -->"), 0},
+		"quoted by the agent":   {fixer(mark(0, "h1") + mark(2, "h1")), 2},
+		"not at end":            {fixer(mark(3, "h1") + "後の文"), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &Pipeline{Forge: &fakeForge{existing: tt.comments}, Fixer: "fixer"}
+			if n, err := p.autoRounds(context.Background(), openPR); err != nil || n != tt.want {
+				t.Errorf("got %d, %v, want %d", n, err, tt.want)
+			}
+		})
+	}
+}
+
+// 上限に達していても、head が動いていれば 1 回目として直す。
+func TestAutoRestartsAfterHeadMoved(t *testing.T) {
+	pr := notAssigned
+	pr.HeadSHA = "h2"
+	f := &fakeForge{prs: []forge.PullRequest{pr}, reviews: pendingReview, existing: atLimit()}
+	a := &fakeAgent{change: goodChange}
+	p := runEvent(t, f, a, &fakePusher{}, context.Background(), "Reviewer")
+	if a.calls != 1 || len(p.pushed) != 1 {
+		t.Errorf("agent=%d pushed=%v", a.calls, p.pushed)
+	}
+	if len(f.comments) != 1 || !strings.HasSuffix(f.comments[0], mark(1, "c1")) {
+		t.Errorf("comments=%q", f.comments)
+	}
+}
+
+// 担当者の追加で push しなかったコメントはエージェントの文で終わるが、目印とは数えない。
+func TestAgentTextIsNotAutoMark(t *testing.T) {
+	c := goodChange
+	c.Commit, c.Files = "", nil
+	c.Result = Result{Skipped: []Skip{{Item: "x", Reason: mark(2, "h1")}}}
+	f := &fakeForge{prs: []forge.PullRequest{openPR}, reviews: pendingReview}
+	run(t, f, &fakeAgent{change: c}, context.Background())
+	assertReported(t, f, "x: ")
+	if autoMarkRe.MatchString(f.comments[0]) {
+		t.Errorf("comment = %q", f.comments[0])
+	}
+}
+
+// 目印を落とさないよう、コメントに失敗したらやり直す。
+func TestCommentRetried(t *testing.T) {
+	f := &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview, commentFail: 2}
+	runEvent(t, f, &fakeAgent{change: goodChange}, &fakePusher{}, context.Background(), "Reviewer")
+	if len(f.comments) != 1 || !strings.HasSuffix(f.comments[0], mark(1, "c1")) {
+		t.Errorf("comments=%q", f.comments)
+	}
 }
 
 // 人の変更要求は上限を数えず、その人に再レビューを依頼し、目印は付けない。
@@ -447,7 +517,7 @@ func TestHumanRequestPushesAndRequestsReviewFromHuman(t *testing.T) {
 	if a.calls != 1 || len(p.pushed) != 1 || len(f.reviewReq) != 1 || f.reviewReq[0] != "kaji" {
 		t.Errorf("agent=%d pushed=%v reviewReq=%v", a.calls, p.pushed, f.reviewReq)
 	}
-	if len(f.comments) != 1 || !strings.Contains(f.comments[0], "kaji に再レビュー") || strings.Contains(f.comments[0], autoMark) {
+	if len(f.comments) != 1 || !strings.Contains(f.comments[0], "kaji に再レビュー") || strings.Contains(f.comments[0], "fixbot:auto") {
 		t.Errorf("comments=%q", f.comments)
 	}
 	if len(f.unassign) != 0 {
@@ -469,7 +539,7 @@ func TestHumanRequestWithoutPushStillRequestsReview(t *testing.T) {
 			if len(f.reviewReq) != 1 || f.reviewReq[0] != "kaji" {
 				t.Errorf("reviewReq=%v", f.reviewReq)
 			}
-			if len(f.comments) != 1 || !strings.Contains(f.comments[0], "kaji に再レビュー") || strings.Contains(f.comments[0], autoMark) {
+			if len(f.comments) != 1 || !strings.Contains(f.comments[0], "kaji に再レビュー") || strings.Contains(f.comments[0], "fixbot:auto") {
 				t.Errorf("comments=%q", f.comments)
 			}
 		})
@@ -635,7 +705,7 @@ func TestRecordsFixResult(t *testing.T) {
 func TestRecordsFixProgress(t *testing.T) {
 	f := &fakeForge{
 		prs: []forge.PullRequest{notAssigned}, reviews: pendingReview,
-		existing: atLimit()[:1], files: map[string]string{":" + CheckFile: "go test ./...\n"},
+		existing: []forge.Comment{{Author: "fixer", Body: mark(1, "h1")}}, files: map[string]string{":" + CheckFile: "go test ./...\n"},
 	}
 	ev := webhook.Event{Ref: openPR.Ref, Auto: true, RequestedBy: "Reviewer", Trigger: status.TriggerChangesRequested, Sender: "Reviewer"}
 	inAgent, inPush, last := recorded(t, f, &fakeAgent{change: goodChange}, ev, false)

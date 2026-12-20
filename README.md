@@ -291,7 +291,7 @@ PR の担当者に `fixer`（`FIXBOT_FIXER`。kaji-dev では `agent`）を追�
 終わったら（直せなかったとき・断ったときも）結果を PR にコメントし、担当者から外す。もう一度追加すればやり直せる。このときの再レビューは人が依頼する。
 
 自動の往復: `fixer` が作った PR に誰か（`fixer` 自身を除く。`reviewer` でも人でも）が変更要求を付けると、担当者の追加なしで直して push し、変更要求を出した人に再レビューを依頼する。`reviewer` の変更要求で push しなかったときは再レビューを頼まずに止まる。人の変更要求のときは、push しなくても（もう直っている・直せなかったなど）結果を見てもらうために再レビューを依頼する。人の PR では動かない。
-`reviewer`（`FIXBOT_REVIEWER`）の変更要求で直すのは 1 つの PR につき 3 回まで（コメントの目印 `<!-- fixbot:auto -->` を数える）。人の変更要求は 1 回ずつ人が出すので数えない（bot の分が 3 回に達していても直す）。`FIXBOT_REVIEWER` が reviewbot の `REVIEWBOT_REVIEWER` とずれると bot の変更要求を人のものとして扱い、上限なしで往復し続けるので、必ず揃える（`reviewer` 以外の bot に変更要求を出させないのも同じ理由）。
+`reviewer`（`FIXBOT_REVIEWER`）の変更要求で直すのは続けて 3 回まで（コメントの目印 `<!-- fixbot:auto 回数 head の SHA -->` で数える）。この自動の修正以外で head が動いたら（人の push、base の取り込み、担当者の追加や人の変更要求での修正）、新しい変更とみなして 0 から数え直す。人の変更要求は 1 回ずつ人が出すので数えない（bot の分が 3 回に達していても直す）。`FIXBOT_REVIEWER` が reviewbot の `REVIEWBOT_REVIEWER` とずれると bot の変更要求を人のものとして扱い、上限なしで往復し続けるので、必ず揃える（`reviewer` 以外の bot に変更要求を出させないのも同じ理由）。
 前の修正が待機中のうちに変更要求が続けて届いたとき、修正は未解消の指摘をまとめて直すが、再レビューを依頼するのは最後に届いた変更要求の人だけ。
 `fixer` の PR を出したエージェントのセッションは、変更要求への対応を fixbot に任せて手を出さない（同時に直すと、後から push した側が拒否される）。
 
@@ -327,7 +327,7 @@ pnpm typecheck
 | `FIXBOT_FORGEJO_TOKEN` | （必須） | `fixer` のトークン（repository と issue の読み書き） |
 | `FIXBOT_WEBHOOK_SECRET` | （必須、16 文字以上） | |
 | `FIXBOT_FIXER` | `fixer` | bot のログイン名。commit の author にもなる |
-| `FIXBOT_REVIEWER` | `reviewer` | レビュー bot のログイン名。この bot の変更要求で直す回数だけ 3 回までに抑える。`REVIEWBOT_REVIEWER` と揃える |
+| `FIXBOT_REVIEWER` | `reviewer` | レビュー bot のログイン名。この bot の変更要求で続けて直す回数だけ 3 回までに抑える。`REVIEWBOT_REVIEWER` と揃える |
 | `FIXBOT_ORCA_BIN` | `orca` | |
 | `FIXBOT_CLAUDE_BIN` | `claude` | |
 | `FIXBOT_MODEL` | `sonnet` | claude の `--model` |

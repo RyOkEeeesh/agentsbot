@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,11 +28,15 @@ type Forge interface {
 	GetFile(ctx context.Context, ref forge.PRRef, commit, path string) ([]byte, error)
 }
 
-// maxAutoRounds は、reviewer bot の変更要求で自動に直す回数の上限（1 つの PR につき）。人の変更要求は数えない。
+// maxAutoRounds は、reviewer bot の変更要求で続けて自動に直す回数の上限。fixbot の自動の修正以外で head が動いたら 0 から数え直す。
+// 人の変更要求は数えない。
 const maxAutoRounds = 3
 
-// autoMark は自動で直したときのコメントに付ける目印。数えて回数の上限を決める。
-const autoMark = "<!-- fixbot:auto -->"
+// autoMark は自動で直したときのコメントの最後に付ける目印。何回目かと、終わったときの head の SHA を残す。
+const autoMark = "<!-- fixbot:auto %d %s -->"
+
+// エージェントの文が紛れ込んでも取り違えないよう、コメントの最後にあるものだけを目印とみなす。
+var autoMarkRe = regexp.MustCompile(`<!-- fixbot:auto (\d+) (\w+) -->\s*$`)
 
 // Agent はワークスペースで修正させ、commit まで済ませる。
 type Agent interface {
@@ -80,18 +86,22 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	var n int
 	var countErr error
 	if byBot {
-		n, countErr = p.autoRounds(ctx, pr.Ref)
+		n, countErr = p.autoRounds(ctx, pr)
 	}
 	switch {
 	case countErr != nil:
 		msg = p.failed(ctx, log, "これまでの自動の修正の回数を数えられませんでした", countErr)
 	case byBot && n >= maxAutoRounds:
-		msg = fmt.Sprintf("自動の修正が %d 回に達したので、ここからは人に任せます。続けるなら担当者に %s を追加してください。", maxAutoRounds, p.Fixer)
+		msg = fmt.Sprintf("自動の修正が %d 回に達したので、ここからは人に任せます。続けるなら、新しい変更を push して再レビューを依頼するか、担当者に %s を追加してください。", maxAutoRounds, p.Fixer)
 	default:
 		if byBot {
 			status.Update(ctx, func(j *status.Job) { j.Trigger.Round, j.Trigger.MaxRounds = n+1, maxAutoRounds })
 		}
-		msg, pushed = p.run(ctx, pr, log)
+		var commit string
+		msg, commit = p.run(ctx, pr, log)
+		// エージェントの文などで終わるコメントが目印と取り違えられないよう、本物を付ける前に崩す
+		msg = strings.ReplaceAll(msg, "<!-- fixbot:auto", "<!-- fixbot\u200b:auto")
+		pushed = commit != ""
 		switch {
 		case askAgain(ev, byBot, pushed):
 			msg += "\n" + ev.RequestedBy + " に再レビューを依頼します。\n"
@@ -99,7 +109,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 			msg += "\n再レビューは必要なら依頼してください。\n"
 		}
 		if byBot {
-			msg += "\n" + autoMark + "\n"
+			head := pr.HeadSHA
+			if pushed {
+				head = commit
+			}
+			msg += "\n" + fmt.Sprintf(autoMark, n+1, head) + "\n"
 		}
 	}
 
@@ -115,8 +129,16 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	// 停止で ctx が切れていても、担当を残さないよう最後まで行う
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	if err := p.Forge.CreateComment(ctx, pr.Ref, msg); err != nil {
-		log.Error("comment", "err", err)
+	// 目印を落とすと、push していた場合は次の回で head が動いたとみなして 0 から数え直すので、失敗したら 3 回まで試す。
+	// 全部失敗すると数え直しになる。
+	var commentErr error
+	for range 3 {
+		if commentErr = p.Forge.CreateComment(ctx, pr.Ref, msg); commentErr == nil {
+			break
+		}
+	}
+	if commentErr != nil {
+		log.Error("comment", "err", commentErr)
 	}
 	if isAssigned {
 		if err := p.Forge.Unassign(ctx, pr.Ref, p.Fixer); err != nil {
@@ -166,38 +188,43 @@ func askAgain(ev webhook.Event, byBot, pushed bool) bool {
 	return ev.Auto && (pushed || !byBot)
 }
 
-// autoRounds は、これまでに自動で直そうとした回数（fixer が目印付きで付けたコメントの数）を返す。
-func (p *Pipeline) autoRounds(ctx context.Context, ref forge.PRRef) (int, error) {
-	comments, err := p.Forge.ListComments(ctx, ref)
+// autoRounds は、今の head までに続けて自動で直そうとした回数を返す。最後の自動の修正が終わったときから
+// head が動いていれば（人の push や、担当者の追加・人の変更要求での修正）、新しい変更とみなして 0 を返す。
+func (p *Pipeline) autoRounds(ctx context.Context, pr forge.PullRequest) (int, error) {
+	comments, err := p.Forge.ListComments(ctx, pr.Ref)
 	if err != nil {
 		return 0, err
 	}
-	n := 0
-	for _, c := range comments {
-		if strings.EqualFold(c.Author, p.Fixer) && strings.Contains(c.Body, autoMark) {
-			n++
+	for _, c := range slices.Backward(comments) {
+		m := autoMarkRe.FindStringSubmatch(c.Body)
+		if m == nil || !strings.EqualFold(c.Author, p.Fixer) {
+			continue
 		}
+		if m[2] != pr.HeadSHA {
+			return 0, nil
+		}
+		return strconv.Atoi(m[1])
 	}
-	return n, nil
+	return 0, nil
 }
 
-// run は修正して push し、PR に書くコメントと push したかを返す。
-func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logger) (string, bool) {
+// run は修正して push し、PR に書くコメントと push した commit（しなければ空）を返す。
+func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logger) (string, string) {
 	switch {
 	case pr.State != "open" || pr.Draft:
-		return "PR が open でないか draft なので、直しません。", false
+		return "PR が open でないか draft なので、直しません。", ""
 	case pr.HeadRepo == "" || pr.HeadRepo != pr.BaseRepo:
-		return "fork からの PR は直しません。", false
+		return "fork からの PR は直しません。", ""
 	case pr.HeadBranch == pr.DefaultBranch:
-		return fmt.Sprintf("head ブランチが default ブランチ（%s）なので、直しません。", pr.DefaultBranch), false
+		return fmt.Sprintf("head ブランチが default ブランチ（%s）なので、直しません。", pr.DefaultBranch), ""
 	}
 	past, err := p.Forge.ListReviews(ctx, pr.Ref)
 	if err != nil {
-		return p.failed(ctx, log, "過去のレビューを取れませんでした", err), false
+		return p.failed(ctx, log, "過去のレビューを取れませんでした", err), ""
 	}
 	pending := Pending(past)
 	if len(pending) == 0 {
-		return "直す指摘がありません（未解消の行コメントも、変更要求の本文もありません）。", false
+		return "直す指摘がありません（未解消の行コメントも、変更要求の本文もありません）。", ""
 	}
 
 	// base 側から読むので、PR やエージェントは確認コマンドを書き換えられない
@@ -207,7 +234,7 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 	case err == nil:
 		check = ParseCheck(data)
 	case !errors.Is(err, forge.ErrNotFound):
-		return p.failed(ctx, log, CheckFile+" を読めませんでした", err), false
+		return p.failed(ctx, log, CheckFile+" を読めませんでした", err), ""
 	}
 
 	log.Info("fix started", "head", pr.HeadSHA, "reviews", len(pending), "checks", len(check))
@@ -215,37 +242,37 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 	change, err := p.Agent.Fix(ctx, pr, Input(pr, pending), check)
 	var refusal Refusal
 	if errors.As(err, &refusal) {
-		return refusal.Reason, false
+		return refusal.Reason, ""
 	}
 	if err != nil {
-		return p.failed(ctx, log, "修正に失敗しました", err), false
+		return p.failed(ctx, log, "修正に失敗しました", err), ""
 	}
 	if change.Commit == "" {
-		return "変更がありません。\n" + report(change.Result, p.reply(ctx, log, pr.Ref, pending, change.Result.Replies)), false
+		return "変更がありません。\n" + report(change.Result, p.reply(ctx, log, pr.Ref, pending, change.Result.Replies)), ""
 	}
 	if bad := Forbidden(change.Files); len(bad) > 0 {
-		return "次のファイルを変更したので、push しませんでした。\n\n- `" + strings.Join(bad, "`\n- `") + "`\n" + report(change.Result, change.Result.Replies), false
+		return "次のファイルを変更したので、push しませんでした。\n\n- `" + strings.Join(bad, "`\n- `") + "`\n" + report(change.Result, change.Result.Replies), ""
 	}
 
 	// 人の push を優先する。確認と push の間に動いても、force しないので git が拒否する。
 	latest, err := p.Forge.GetPullRequest(ctx, pr.Ref)
 	if err != nil {
-		return p.failed(ctx, log, "push の前の確認に失敗しました", err), false
+		return p.failed(ctx, log, "push の前の確認に失敗しました", err), ""
 	}
 	if latest.HeadSHA != pr.HeadSHA {
-		return fmt.Sprintf("修正の間に head が %.8s から %.8s に動いたので、push しませんでした。もう一度担当者に追加すればやり直せます。", pr.HeadSHA, latest.HeadSHA), false
+		return fmt.Sprintf("修正の間に head が %.8s から %.8s に動いたので、push しませんでした。もう一度担当者に追加すればやり直せます。", pr.HeadSHA, latest.HeadSHA), ""
 	}
 	if latest.State != "open" || latest.Draft {
-		return "修正の間に PR が閉じられたか draft になったので、push しませんでした。", false
+		return "修正の間に PR が閉じられたか draft になったので、push しませんでした。", ""
 	}
 	status.Update(ctx, func(j *status.Job) { j.Stage = status.StagePush })
 	if err := p.Pusher.Push(ctx, change.GitDir, pr, change.Commit); err != nil {
-		return p.failed(ctx, log, "push に失敗しました", err), false
+		return p.failed(ctx, log, "push に失敗しました", err), ""
 	}
 	log.Info("fix pushed", "commit", change.Commit, "files", len(change.Files))
 	setResult(ctx, status.Result{Kind: status.ResultPushed, Commit: change.Commit})
 	left := p.reply(ctx, log, pr.Ref, pending, change.Result.Replies)
-	return fmt.Sprintf("%s に push しました（%.8s）。\n%s", pr.HeadBranch, change.Commit, report(change.Result, left)), true
+	return fmt.Sprintf("%s に push しました（%.8s）。\n%s", pr.HeadBranch, change.Commit, report(change.Result, left)), change.Commit
 }
 
 // reply はエージェントの返信を、同じ path:line の未解消の行コメントのうち一番新しいもののスレッドに付ける。
