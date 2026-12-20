@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +28,9 @@ type Forgejo struct {
 	baseURL string // 例: https://forgejo.kaji.fyi
 	token   string
 	http    *http.Client
+
+	// Login と Password は ResolveComments だけが使う（Web のログイン）。
+	Login, Password string
 }
 
 func NewForgejo(baseURL, token string, httpClient *http.Client) *Forgejo {
@@ -218,6 +223,7 @@ func (f *Forgejo) ListReviews(ctx context.Context, ref PRRef) ([]PastReview, err
 			past := PastReview{ID: r.ID, Author: r.User.Login, State: r.State, CommitID: r.CommitID, Body: r.Body}
 			if r.CommentsCount > 0 {
 				var comments []struct {
+					ID               int64        `json:"id"`
 					Path             string       `json:"path"`
 					Body             string       `json:"body"`
 					Position         int          `json:"position"`
@@ -233,7 +239,7 @@ func (f *Forgejo) ListReviews(ctx context.Context, ref PRRef) ([]PastReview, err
 					if line == 0 {
 						line, old = c.OriginalPosition, true
 					}
-					past.Comments = append(past.Comments, PastComment{Author: c.User.Login, Path: c.Path, Body: c.Body, Line: line, Old: old, Resolved: c.Resolver != nil})
+					past.Comments = append(past.Comments, PastComment{ID: c.ID, Author: c.User.Login, Path: c.Path, Body: c.Body, Line: line, Old: old, Resolved: c.Resolver != nil})
 				}
 			}
 			reviews = append(reviews, past)
@@ -290,6 +296,56 @@ func (f *Forgejo) ReplyComment(ctx context.Context, ref PRRef, reviewID int64, c
 		req["new_position"] = c.Line
 	}
 	return f.send(ctx, http.MethodPost, fmt.Sprintf("%s/reviews/%d/comments", f.repoPath(ref), reviewID), req)
+}
+
+// ResolveComments は Web の「会話を解決」と同じルートを使う。API には解決がなく、このルートはトークンを受け付けないので、
+// パスワードでログインする。2 段階認証が有効なユーザーでは使えない。
+// shortcut: 公開 API ではないので Forgejo の更新で壊れうる。API に解決が入ったら置き換える。
+func (f *Forgejo) ResolveComments(ctx context.Context, ref PRRef, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if f.Login == "" || f.Password == "" {
+		return errors.New("forgejo login or password is not set")
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return err
+	}
+	web := *f.http
+	web.Jar = jar
+	// ログインしていないと 200 のログイン画面へ転送されるので、追わずに失敗と分かるようにする
+	web.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	post := func(path string, form url.Values, want int) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.baseURL+path, strings.NewReader(form.Encode()))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := web.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		if loc := resp.Header.Get("Location"); resp.StatusCode != want || strings.Contains(loc, "/user/two_factor") || strings.Contains(loc, "/user/webauthn") {
+			return fmt.Errorf("forgejo POST %s: %s (location %q)", path, resp.Status, loc)
+		}
+		return nil
+	}
+	// 失敗したログインは 200 でログイン画面を返す
+	if err := post("/user/login", url.Values{"user_name": {f.Login}, "password": {f.Password}}, http.StatusSeeOther); err != nil {
+		return fmt.Errorf("login: %w", err)
+	}
+	path := fmt.Sprintf("/%s/%s/issues/resolve_conversation", url.PathEscape(ref.Owner), url.PathEscape(ref.Repo))
+	var errs []error
+	for _, id := range ids {
+		form := url.Values{"origin": {"timeline"}, "action": {"Resolve"}, "comment_id": {strconv.FormatInt(id, 10)}}
+		if err := post(path, form, http.StatusOK); err != nil {
+			errs = append(errs, fmt.Errorf("resolve comment %d: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (f *Forgejo) issuePath(ref PRRef) string {

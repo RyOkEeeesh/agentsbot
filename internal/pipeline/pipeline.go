@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 
@@ -149,6 +150,14 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 			return fmt.Errorf("post review: %w", err)
 		}
 		log.Info("review posted", "head", pr.HeadSHA, "verdict", result.Verdict, "event", review.Event, "comments", len(review.Comments), status.UsageAttr(ctx))
+		// レビューは投稿済みなので、解決できなくても失敗にしない。次の再レビューでまた試す
+		if ids := threadsToResolve(past, result.Resolved, p.Reviewer); len(ids) > 0 {
+			if err := p.Forge.ResolveComments(ctx, ref, ids); err != nil {
+				log.Warn("resolve comments", "ids", ids, "err", err)
+			} else {
+				log.Info("comments resolved", "ids", ids)
+			}
+		}
 		// 直っていない前の指摘は行コメントに出し直さないので、別に数える
 		done := status.Result{Kind: status.ResultChangesRequested, Comments: len(result.Comments) + len(result.Unresolved)}
 		if review.Event == forge.EventApprove {
@@ -157,6 +166,25 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 		setResult(ctx, done)
 		return nil
 	}
+}
+
+// threadsToResolve は、エージェントが解消とした行コメントのスレッドの先頭の ID を返す（Forgejo は先頭で解決済みかを決める）。
+// bot が始めた未解決のスレッドだけにし、人の指摘や知らない ID は無視する。
+func threadsToResolve(past []forge.PastReview, resolved []int64, reviewer string) []int64 {
+	var out []int64
+	for _, r := range past {
+		for _, c := range r.Comments {
+			// ID が応答に無いと 0 になるので、0 では照合も送信もしない
+			if c.ID <= 0 || !slices.Contains(resolved, c.ID) {
+				continue
+			}
+			head := r.Comments[slices.IndexFunc(r.Comments, c.SameThread)]
+			if head.ID > 0 && strings.EqualFold(head.Author, reviewer) && !head.Resolved && !slices.Contains(out, head.ID) {
+				out = append(out, head.ID)
+			}
+		}
+	}
+	return out
 }
 
 // prepOptions は bot 全体の設定に、リポジトリの除外ファイルのパターンを足す。

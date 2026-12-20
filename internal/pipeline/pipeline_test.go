@@ -30,6 +30,9 @@ type fakeForge struct {
 
 	reviews    []forge.PastReview
 	reviewsErr error
+
+	resolved   []int64
+	resolveErr error
 }
 
 const defaultDiff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n x\n+y\n"
@@ -65,6 +68,14 @@ func (f *fakeForge) ListReviews(context.Context, forge.PRRef) ([]forge.PastRevie
 func (f *fakeForge) PostReview(_ context.Context, _ forge.PRRef, r forge.Review) error {
 	f.posted = append(f.posted, r)
 	return nil
+}
+
+func (f *fakeForge) ResolveComments(_ context.Context, _ forge.PRRef, ids []int64) error {
+	if len(f.posted) == 0 {
+		return errors.New("resolved before posting")
+	}
+	f.resolved = append(f.resolved, ids...)
+	return f.resolveErr
 }
 
 // fakeRunner は決まった結果を返し、受け取った依頼を覚えておく。
@@ -374,6 +385,37 @@ func TestPassesPastReviews(t *testing.T) {
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 	if len(fr.got) != 1 || len(fr.got[0].Past) != 1 || fr.got[0].Past[0].Body != "前" || fr.got[0].Reviewer != "reviewer" {
 		t.Errorf("request = %+v", fr.got)
+	}
+}
+
+func TestResolvesFixedComments(t *testing.T) {
+	ff := &fakeForge{heads: []string{"h1"}, resolveErr: errors.New("login failed"), reviews: []forge.PastReview{
+		{Author: "reviewer", Comments: []forge.PastComment{
+			{ID: 1, Author: "reviewer", Path: "a.go", Line: 3},
+			{ID: 2, Author: "agent", Path: "a.go", Line: 3},                    // 1 への返信
+			{ID: 3, Author: "reviewer", Path: "a.go", Line: 9},                 // エージェントが挙げていない
+			{ID: 4, Author: "reviewer", Path: "b.go", Line: 1, Resolved: true}, // 解決済み
+			{ID: 7, Author: "reviewer", Path: "a.go", Line: 3, Old: true},      // 旧ファイル側の別のスレッド
+			{ID: 0, Author: "reviewer", Path: "c.go", Line: 1},                 // ID が取れていない
+			{ID: 9, Author: "agent", Path: "c.go", Line: 1},                    // 先頭の ID が無いスレッドへの返信
+			{ID: 0, Author: "agent", Path: "a.go", Line: 9},                    // 3 への返信で ID が取れていない
+		}},
+		{Author: "reviewer", Comments: []forge.PastComment{{ID: 5, Author: "reviewer", Path: "a.go", Line: 3}}}, // 同じ行の別のスレッド
+		{Author: "kaji", Comments: []forge.PastComment{
+			{ID: 6, Author: "kaji", Path: "a.go", Line: 3},     // 人の指摘
+			{ID: 8, Author: "reviewer", Path: "a.go", Line: 3}, // 人の指摘への bot の返信
+		}},
+	}}
+	fr := &fakeRunner{result: runner.Result{Verdict: "approve", Summary: "s", Resolved: []int64{0, 1, 2, 4, 5, 6, 7, 8, 9, 99}}}
+	p := New(ff, fr, quiet(), prep.Options{})
+	p.Reviewer = "Reviewer"
+	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
+	if !reflect.DeepEqual(ff.resolved, []int64{1, 7, 5}) {
+		t.Errorf("resolved = %v", ff.resolved)
+	}
+	// 解決に失敗しても、投稿済みのレビューはやり直さない
+	if len(ff.posted) != 1 || !p.isDone("d1") {
+		t.Errorf("posted %d, done %v", len(ff.posted), p.isDone("d1"))
 	}
 }
 

@@ -40,6 +40,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 | 変数                       | 既定値                     | 説明                                                    |
 | -------------------------- | -------------------------- | ------------------------------------------------------- |
 | `REVIEWBOT_FORGEJO_TOKEN`  | （必須）                   | `reviewer` ユーザーのトークン（権限は下の「トークン」） |
+| `REVIEWBOT_FORGEJO_PASSWORD` | （空）                   | `reviewer` のログインのパスワード。直った指摘のスレッドを解決するのに使う（下の「再レビュー」）。空なら解決しない |
 | `REVIEWBOT_WEBHOOK_SECRET` | （必須）                   | webhook の secret（16 文字以上）                        |
 | `REVIEWBOT_LISTEN`         | `:8080`                    | 待ち受けアドレス                                        |
 | `REVIEWBOT_FORGEJO_URL`    | `https://forgejo.kaji.fyi` | Forgejo の URL                                          |
@@ -61,7 +62,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 1. Orca に登録したリポジトリ（Forgejo と**同じ名前**で登録しておく）で `git fetch origin refs/pull/<番号>/head`
 2. `orca worktree create` で PR の head からワークスペースを作る。setup（`pnpm install` など）は走らせない。PR を `--reference` で紐付ける
 3. 材料（PR の説明・コミット一覧・前処理した diff・依存の変更・過去のレビュー）を `.review/input.md` に書き、`orca terminal create` で権限を絞った `agy -p` を起動する
-4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments` / `unresolved`）を読む
+4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments` / `unresolved` / `resolved`）を読む
 5. 終わったら（失敗・キャンセル・タイムアウトでも）`orca worktree rm` でワークスペースを消す
 
 - ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。端末には agy の出力（1 行 1 つの JSON、`--output-format stream-json`）がそのまま流れる。同じものを `.review/usage.jsonl` にも書き、使用トークンを読む
@@ -96,13 +97,16 @@ go test -tags live -run Live -v ./internal/runner
 
 | 状態 | 扱い |
 |---|---|
-| コードが直っている | 解消 |
+| コードが直っている | 解消。スレッドを解決する |
 | 直っておらず、返信がない／返信の理由が妥当でない | 未解消。総評に一覧で出し、変更を要求する（行コメントは出し直さない） |
-| 理由の返信があり妥当 | 取り下げ |
+| 理由の返信があり妥当 | 取り下げ。スレッドを解決する |
 | 「後で直す」「別の PR でやる」という返信 | 保留。🔴 でも承認を止めない |
 | 人が resolve した | 終わり |
 
-bot はスレッドを resolve しない（Forgejo に API がない）。
+解決するのは bot が始めたスレッドだけで、レビューの投稿の後に行う。Forgejo の API には解決がなく、画面と同じルート（`/<owner>/<repo>/issues/resolve_conversation`）はトークンを受け付けないので、`REVIEWBOT_FORGEJO_PASSWORD` でログインして呼ぶ。
+
+- `reviewer` の 2 段階認証は無効にしておく
+- 公開 API ではないので、Forgejo の更新で動かなくなることがある。失敗してもレビューは投稿済みで、ログに `resolve comments` の警告が残る
 
 ### diff の前処理
 
@@ -295,7 +299,7 @@ PR の担当者に `fixer`（`FIXBOT_FIXER`。kaji-dev では `agent`）を追�
 前の修正が待機中のうちに変更要求が続けて届いたとき、修正は未解消の指摘をまとめて直すが、再レビューを依頼するのは最後に届いた変更要求の人だけ。
 `fixer` の PR を出したエージェントのセッションは、変更要求への対応を fixbot に任せて手を出さない（同時に直すと、後から push した側が拒否される）。
 
-- 直す対象: resolve されていない行コメント（同じ path:line のスレッドのどれかが resolve 済みなら除く）と、承認以外のレビューの本文
+- 直す対象: resolve されていない行コメント（スレッドのどれかが resolve 済みなら除く）と、承認以外のレビューの本文（`FIXBOT_REVIEWER` の本文は最新だけ。未解消の指摘は毎回書き直されるため）
 - 断るもの: draft・closed の PR、fork からの PR、head ブランチが default ブランチの PR、head に `.fix` がある PR
 - エージェントは Claude Code（既定は Sonnet）。シェルは渡さず、ファイルの道具（Read・Grep・Glob・Edit・Write）をワークスペースの中に閉じ込め、PR に入った設定・hooks・MCP・CLAUDE.md は読まない（`--restricted --safe-mode --strict-mcp-config`）。編集と `.fix/result.json` を書くだけで、commit と push はプログラムが行う（hooks は動かさず、force はしない）
 - 利用制限・認証切れなどで Claude Code が結果を書かずに終了したときは、新しいワークスペースを作り直して agy（既定は `gemini-helium-high`、reviewbot と同じサンドボックスと権限の制限）へフォールバックする。PR に agy の設定フォルダ（`.agents` など）がある場合は agy を起動せず断る

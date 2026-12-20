@@ -28,6 +28,7 @@ type config struct {
 	Listen        string
 	ForgejoURL    string
 	ForgejoToken  string
+	ForgejoPass   string
 	WebhookSecret string
 	Reviewer      string
 	AutoAuthors   []string
@@ -44,6 +45,7 @@ func loadConfig() (config, error) {
 		Listen:        getenv("REVIEWBOT_LISTEN", ":8080"),
 		ForgejoURL:    getenv("REVIEWBOT_FORGEJO_URL", "https://forgejo.kaji.fyi"),
 		ForgejoToken:  os.Getenv("REVIEWBOT_FORGEJO_TOKEN"),
+		ForgejoPass:   os.Getenv("REVIEWBOT_FORGEJO_PASSWORD"),
 		WebhookSecret: os.Getenv("REVIEWBOT_WEBHOOK_SECRET"),
 		Reviewer:      getenv("REVIEWBOT_REVIEWER", "reviewer"),
 		OrcaBin:       getenv("REVIEWBOT_ORCA_BIN", "orca"),
@@ -133,6 +135,10 @@ func run() error {
 	defer stop()
 
 	fc := forge.NewForgejo(cfg.ForgejoURL, cfg.ForgejoToken, &http.Client{Timeout: 60 * time.Second})
+	fc.Login, fc.Password = cfg.Reviewer, cfg.ForgejoPass
+	if cfg.ForgejoPass == "" {
+		log.Warn("REVIEWBOT_FORGEJO_PASSWORD is not set; fixed comments will not be resolved")
+	}
 	pl := pipeline.New(fc, runner.NewOrca(cfg.OrcaBin, cfg.Model, cfg.ReviewTimeout, log), log, cfg.Prep)
 	pl.Reviewer = cfg.Reviewer
 	q := queue.New()

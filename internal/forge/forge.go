@@ -87,10 +87,16 @@ type PastReview struct {
 
 // PastComment は投稿済みの行コメント。返信も同じ Path と Line のコメントとして入る。
 type PastComment struct {
+	ID                 int64
 	Author, Path, Body string
 	Line               int
 	Old                bool // Line が旧ファイル側の行番号
 	Resolved           bool
+}
+
+// SameThread は、同じレビューの中の d と同じスレッドか。Forgejo はレビューが違えば同じ行でも別のスレッドにする。
+func (c PastComment) SameThread(d PastComment) bool {
+	return c.Path == d.Path && c.Line == d.Line && c.Old == d.Old
 }
 
 // Client は forge ごとの実装が満たす interface。
@@ -102,4 +108,6 @@ type Client interface {
 	// ListReviews は投稿済みのレビューを古い順に返す。
 	ListReviews(ctx context.Context, ref PRRef) ([]PastReview, error)
 	PostReview(ctx context.Context, ref PRRef, review Review) error
+	// ResolveComments は行コメントのスレッドを解決済みにする。ids はスレッドの先頭のコメントの ID。
+	ResolveComments(ctx context.Context, ref PRRef, ids []int64) error
 }

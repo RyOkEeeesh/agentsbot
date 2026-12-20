@@ -88,31 +88,27 @@ type Refusal struct{ Reason string }
 
 func (r Refusal) Error() string { return r.Reason }
 
-// Pending は直す対象の指摘を返す。行コメントは path:line ごとのスレッドで見て、どれか 1 つでも resolve 済みなら
+// Pending は直す対象の指摘を返す。行コメントはレビューごとのスレッドで見て、どれか 1 つでも resolve 済みなら
 // スレッドごと除く。承認したレビューの本文と、本文も行コメントも残らないレビューも除く。
-func Pending(past []forge.PastReview) []forge.PastReview {
-	type key struct {
-		path string
-		line int
-	}
-	resolved := map[key]bool{}
-	for _, r := range past {
-		for _, c := range r.Comments {
-			if c.Resolved {
-				resolved[key{c.Path, c.Line}] = true
-			}
+// reviewer（レビュー bot）の本文は最新だけ残す。未解消の指摘は毎回書き直されるので、古い本文は直したものを混ぜるだけになる。
+func Pending(past []forge.PastReview, reviewer string) []forge.PastReview {
+	latest := -1
+	for i, r := range past {
+		// 返信だけのレビューは本文が空なので、最新に数えない（直前の本文が落ちる）
+		if strings.EqualFold(r.Author, reviewer) && (r.State == "APPROVED" || strings.TrimSpace(r.Body) != "") {
+			latest = i
 		}
 	}
 	var out []forge.PastReview
-	for _, r := range past {
+	for i, r := range past {
 		var comments []forge.PastComment
 		for _, c := range r.Comments {
-			if !resolved[key{c.Path, c.Line}] {
+			if !slices.ContainsFunc(r.Comments, func(d forge.PastComment) bool { return d.Resolved && d.SameThread(c) }) {
 				comments = append(comments, c)
 			}
 		}
 		r.Comments = comments
-		if r.State == "APPROVED" {
+		if r.State == "APPROVED" || (strings.EqualFold(r.Author, reviewer) && i != latest) {
 			r.Body = ""
 		}
 		if strings.TrimSpace(r.Body) == "" && len(r.Comments) == 0 {

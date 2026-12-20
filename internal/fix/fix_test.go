@@ -21,18 +21,23 @@ func TestPending(t *testing.T) {
 		{Author: "reviewer", State: "REQUEST_CHANGES", Body: "直してください", Comments: []forge.PastComment{
 			{Author: "reviewer", Path: "a.go", Line: 3, Body: "x"},
 			{Author: "reviewer", Path: "b.go", Line: 9, Body: "y"},
+			{Author: "u", Path: "a.go", Line: 3, Body: "直しました", Resolved: true}, // スレッドのどれかが resolve 済み
 		}},
 		{Author: "u", State: "COMMENT", Comments: []forge.PastComment{
-			{Author: "u", Path: "a.go", Line: 3, Body: "直しました", Resolved: true}, // スレッドのどれかが resolve 済み
+			{Author: "u", Path: "a.go", Line: 3, Body: "同じ行の別のスレッド"},
 		}},
 		{Author: "reviewer", State: "APPROVED", Body: "LGTM"},
 		{Author: "u", State: "APPROVED", Body: "OK", Comments: []forge.PastComment{{Author: "u", Path: "c.go", Line: 1, Body: "ここも"}}},
 		{Author: "u", State: "COMMENT", Body: "  "},
 	}
-	got := Pending(past)
+	// 最新の本文だけを残す処理を外し、スレッドごとの解決を見るために、別の名前を bot にする
+	got := Pending(past, "bot")
 	want := []forge.PastReview{
 		{Author: "reviewer", State: "REQUEST_CHANGES", Body: "直してください", Comments: []forge.PastComment{
 			{Author: "reviewer", Path: "b.go", Line: 9, Body: "y"},
+		}},
+		{Author: "u", State: "COMMENT", Comments: []forge.PastComment{
+			{Author: "u", Path: "a.go", Line: 3, Body: "同じ行の別のスレッド"},
 		}},
 		{Author: "u", State: "APPROVED", Comments: []forge.PastComment{{Author: "u", Path: "c.go", Line: 1, Body: "ここも"}}},
 	}
@@ -41,9 +46,58 @@ func TestPending(t *testing.T) {
 	}
 }
 
+func TestPendingKeepsLatestBotBody(t *testing.T) {
+	old := forge.PastComment{Path: "a.go", Line: 1, Body: "未解決"}
+	got := Pending([]forge.PastReview{
+		{Author: "reviewer", State: "REQUEST_CHANGES", Body: "1 回目"},
+		{Author: "reviewer", State: "REQUEST_CHANGES", Body: "2 回目", Comments: []forge.PastComment{old}},
+		{Author: "kaji", State: "REQUEST_CHANGES", Body: "人 1"},
+		{Author: "Reviewer", State: "REQUEST_CHANGES", Body: "3 回目"},
+		{Author: "kaji", State: "REQUEST_CHANGES", Body: "人 2"},
+	}, "reviewer")
+	want := []forge.PastReview{
+		{Author: "reviewer", State: "REQUEST_CHANGES", Comments: []forge.PastComment{old}},
+		{Author: "kaji", State: "REQUEST_CHANGES", Body: "人 1"},
+		{Author: "Reviewer", State: "REQUEST_CHANGES", Body: "3 回目"},
+		{Author: "kaji", State: "REQUEST_CHANGES", Body: "人 2"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Pending =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestPendingEmptyBotReviewKeepsBody(t *testing.T) {
+	body := forge.PastReview{Author: "reviewer", State: "REQUEST_CHANGES", Body: "直してください"}
+	got := Pending([]forge.PastReview{body, {Author: "reviewer", State: "COMMENT"}}, "reviewer")
+	if want := []forge.PastReview{body}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Pending = %+v, want %+v", got, want)
+	}
+}
+
+func TestPendingApprovalDropsOlderBotBody(t *testing.T) {
+	got := Pending([]forge.PastReview{
+		{Author: "reviewer", State: "REQUEST_CHANGES", Body: "直してください"},
+		{Author: "reviewer", State: "APPROVED"},
+	}, "reviewer")
+	if len(got) != 0 {
+		t.Errorf("Pending = %+v, want empty", got)
+	}
+}
+
+func TestPendingSeparatesOldSide(t *testing.T) {
+	open := forge.PastComment{Path: "a.go", Line: 1}
+	got := Pending([]forge.PastReview{{State: "COMMENT", Comments: []forge.PastComment{
+		{Path: "a.go", Line: 1, Old: true, Resolved: true},
+		open,
+	}}}, "reviewer")
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Comments, []forge.PastComment{open}) {
+		t.Errorf("Pending = %+v", got)
+	}
+}
+
 func TestPendingAllResolved(t *testing.T) {
 	past := []forge.PastReview{{State: "COMMENT", Comments: []forge.PastComment{{Path: "a.go", Line: 1, Resolved: true}}}}
-	if got := Pending(past); len(got) != 0 {
+	if got := Pending(past, "reviewer"); len(got) != 0 {
 		t.Errorf("Pending = %+v, want empty", got)
 	}
 }

@@ -28,8 +28,8 @@ func TestParseResult(t *testing.T) {
 	if _, err := ParseResult([]byte(ok + "\n")); err != nil {
 		t.Errorf("trailing newline: %v", err)
 	}
-	u, err := ParseResult([]byte(`{"verdict":"request_changes","summary":"s","unresolved":["a.go:3 nil"]}`))
-	if err != nil || len(u.Unresolved) != 1 {
+	u, err := ParseResult([]byte(`{"verdict":"request_changes","summary":"s","unresolved":["a.go:3 nil"],"resolved":[12]}`))
+	if err != nil || len(u.Unresolved) != 1 || len(u.Resolved) != 1 || u.Resolved[0] != 12 {
 		t.Errorf("unresolved = %+v, %v", u, err)
 	}
 	for _, bad := range []string{
@@ -73,11 +73,11 @@ func TestInputPastReviews(t *testing.T) {
 		Author: "reviewer", State: "REQUEST_CHANGES", CommitID: "c0ffee",
 		Body: "前の総評\n\n### 未解消の指摘\n\n- b.go:9 残り\n\n<details><summary>reviewbot の前処理</summary>\n\n前処理の中身\n</details>\n",
 		Comments: []forge.PastComment{
-			{Author: "reviewer", Path: "a.go", Line: 3, Body: "nil です"},
+			{ID: 12, Author: "reviewer", Path: "a.go", Line: 3, Body: "nil です"},
 			{Author: "kaji", Path: "a.go", Line: 3, Body: "後で直す", Resolved: true},
 		},
 	}}})
-	for _, want := range []string{"## 過去のレビュー", "bot のログイン名: reviewer", "REQUEST_CHANGES", "c0ffee", "前の総評", "- b.go:9 残り", "a.go:3", "kaji", "後で直す", "（resolve 済み）", "unresolved"} {
+	for _, want := range []string{"## 過去のレビュー", "bot のログイン名: reviewer", "REQUEST_CHANGES", "c0ffee", "前の総評", "- b.go:9 残り", "a.go:3 by reviewer [id 12]", "kaji", "後で直す", "（resolve 済み）", "unresolved", "古いレビューのものも 1 件ずつ見る"} {
 		if !strings.Contains(in, want) {
 			t.Errorf("input lacks %q:\n%s", want, in)
 		}

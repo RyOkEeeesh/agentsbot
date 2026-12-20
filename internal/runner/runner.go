@@ -39,6 +39,8 @@ type Result struct {
 	Comments []Comment `json:"comments"`
 	// Unresolved は直っていない前の指摘。行コメントは出し直さない。
 	Unresolved []string `json:"unresolved"`
+	// Resolved は解消か取り下げと判断した、bot の前の行コメントの ID。プログラムがスレッドを解決済みにする。
+	Resolved []int64 `json:"resolved"`
 }
 
 // Runner はレビューを 1 件実行する。ctx がキャンセルされたら途中でも止めて片付ける。
@@ -138,7 +140,8 @@ Claude Code の pr-review-toolkit と同じく、次の 4 つの観点で順に 
   "verdict": "approve | request_changes",
   "summary": "総評（Markdown、日本語）",
   "comments": [{"path": "diff のファイルパス", "line": 新ファイル側の行番号, "body": "指摘（Markdown、日本語）"}],
-  "unresolved": ["直っていない前の指摘の path:line と要約"]
+  "unresolved": ["直っていない前の指摘の path:line と要約"],
+  "resolved": [解消か取り下げにした bot の前の行コメントの ID（数値）]
 }
 `+"```"+`
 
@@ -146,6 +149,7 @@ Claude Code の pr-review-toolkit と同じく、次の 4 つの観点で順に 
 - summary: 全体の評価と、重さごとの指摘の要約（Critical / Warning / Suggestion の見出しで、ない重さは省く）。良かった点も短く書く
 - comments の line は diff の左端の行番号（新ファイル側）。diff に出ている行（追加行と前後の行）にだけ付けられる
 - 指摘がなければ comments は空の配列。未解消の指摘がなければ unresolved は空の配列
+- resolved には「過去のレビュー」で解消か取り下げと判断した bot の行コメントの ID（見出しの [id 数値]）を書く。プログラムがそのスレッドを解決済みにする。なければ空の配列
 
 ## PR の内容
 
@@ -202,6 +206,8 @@ bot の前の指摘（行コメント、総評、「未解消の指摘」の一�
 - resolve 済み: 終わり
 
 未解消は comments に出し直さず、unresolved に入れる。解消・取り下げ・保留は、理由と一緒に summary に書く。
+bot の行コメントのうち、解消と取り下げは ID を resolved にも入れる。未解消・保留・resolve 済みと、人の指摘は入れない。
+（resolve 済み）の付いていない bot の行コメントは、古いレビューのものも 1 件ずつ見る。前の総評に解消・取り下げと書いてあっても、まだ解決されていないので、今も当てはまるなら ID を入れる。
 `
 
 // PastReviews は過去のレビューを古い順の本文にする。上限を超える分は古いものから落とす。
@@ -219,7 +225,7 @@ func PastReviews(past []forge.PastReview) string {
 			if c.Resolved {
 				resolved = "（resolve 済み）"
 			}
-			fmt.Fprintf(&b, "--- %s:%d by %s%s\n%s\n", c.Path, c.Line, c.Author, resolved, strings.TrimSpace(c.Body))
+			fmt.Fprintf(&b, "--- %s:%d by %s [id %d]%s\n%s\n", c.Path, c.Line, c.Author, c.ID, resolved, strings.TrimSpace(c.Body))
 		}
 		block := b.String()
 		if size+len(block) > maxPastBytes {

@@ -222,7 +222,7 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 	if err != nil {
 		return p.failed(ctx, log, "過去のレビューを取れませんでした", err), ""
 	}
-	pending := Pending(past)
+	pending := Pending(past, p.Reviewer)
 	if len(pending) == 0 {
 		return "直す指摘がありません（未解消の行コメントも、変更要求の本文もありません）。", ""
 	}
