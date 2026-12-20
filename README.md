@@ -19,7 +19,7 @@ internal/webhook/   署名検証・イベントの正規化（review_requested �
 internal/forge/     Forgejo クライアント（PR 取得・diff 取得・過去のレビュー取得・レビュー投稿）
 internal/prep/      diff の解析・除外・行番号付きの本文・サイズ上限
 internal/runner/    エージェントにレビューを頼み、結果の JSON を受け取る（Orca 経由）
-internal/queue/     ジョブの並列実行（別の PR は REVIEWBOT_WORKERS 本まで並列、同じ PR は直列。同じ PR の新しい依頼が来たら実行中のものをキャンセル）
+internal/queue/     ジョブの並列実行（別の PR は REVIEWBOT_WORKERS・FIXBOT_WORKERS 本まで並列、同じ PR は直列。同じ PR の新しい依頼が来たら、reviewbot は実行中のものをキャンセルし、fixbot は終わるのを待つ）
 internal/pipeline/  1 件の依頼の処理（途中で head が動いたらやり直す）
 internal/status/    今なにをしているか（実行中・待ち・最近の結果）を持ち、JSON と SSE で返す
 internal/fix/       修正 bot の処理（直す指摘の選び出し・commit・push 前の確認・push）
@@ -333,6 +333,7 @@ pnpm typecheck
 | `FIXBOT_MODEL` | `sonnet` | claude の `--model` |
 | `FIXBOT_FALLBACK_MODEL` | `gemini-4-hydrogen` | claude が結果を書かずに終了したときにフォールバックする agy の `--model`（空文字で無効） |
 | `FIXBOT_TIMEOUT` | `30m` | 1 件の修正にかけてよい時間 |
+| `FIXBOT_WORKERS` | `1` | 同時に直す PR の数（同じ PR は常に 1 件ずつ）。`.fixbot-check` も同時に走るので、CPU とメモリに合わせて決める |
 | `FIXBOT_LOG_LEVEL` | `info` | |
 
 ### 配置
