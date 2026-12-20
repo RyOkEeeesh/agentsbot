@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
 )
 
@@ -61,6 +62,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	getCancel()
 	if err != nil {
 		log.Error("get pull request", "err", err)
+		setResult(ctx, status.Result{Kind: status.ResultFailed, Text: status.Clip("get pull request: "+err.Error(), 500)})
 		return
 	}
 	isAssigned := assigned(pr.Assignees, p.Fixer)
@@ -85,6 +87,9 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 	case byBot && n >= maxAutoRounds:
 		msg = fmt.Sprintf("自動の修正が %d 回に達したので、ここからは人に任せます。続けるなら担当者に %s を追加してください。", maxAutoRounds, p.Fixer)
 	default:
+		if byBot {
+			status.Update(ctx, func(j *status.Job) { j.Trigger.Round, j.Trigger.MaxRounds = n+1, maxAutoRounds })
+		}
 		msg, pushed = p.run(ctx, pr, log)
 		switch {
 		case askAgain(ev, byBot, pushed):
@@ -97,8 +102,14 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 		}
 	}
 
+	status.Update(ctx, func(j *status.Job) {
+		j.Stage = status.StageReply
+		if j.Result == nil { // push も失敗もしていなければ、直さなかった理由がコメントの 1 行目にある
+			j.Result = &status.Result{Kind: status.ResultNotPushed, Text: status.Clip(msg, 500)}
+		}
+	})
 	// どう終わったかをログだけで追えるよう、コメントの 1 行目を残す
-	log.Info("fix finished", "pushed", pushed, "result", strings.SplitN(msg, "\n", 2)[0])
+	log.Info("fix finished", "pushed", pushed, "result", strings.SplitN(msg, "\n", 2)[0], status.UsageAttr(ctx))
 
 	// 停止で ctx が切れていても、担当を残さないよう最後まで行う
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
@@ -116,6 +127,32 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 			log.Error("request review", "err", err)
 		}
 	}
+}
+
+func setResult(ctx context.Context, r status.Result) {
+	status.Update(ctx, func(j *status.Job) { j.Result = &r })
+}
+
+// findings は画面に出す「直している指摘」。行コメントは path:line ごとに最初の 1 件（後は返信）だけにする。
+func findings(pending []forge.PastReview) []status.Finding {
+	type key struct {
+		path string
+		line int
+	}
+	seen := map[key]bool{}
+	var out []status.Finding
+	for _, r := range pending {
+		if text := status.Clip(r.Body, 200); text != "" {
+			out = append(out, status.Finding{Author: r.Author, Text: text})
+		}
+		for _, c := range r.Comments {
+			if k := (key{c.Path, c.Line}); !seen[k] {
+				seen[k] = true
+				out = append(out, status.Finding{Path: c.Path, Line: c.Line, Author: c.Author, Text: status.Clip(c.Body, 200)})
+			}
+		}
+	}
+	return out
 }
 
 // askAgain は、変更要求を出した人に再レビューを依頼するか。bot には push したときだけ（同じ指摘で空回りしないよう）、
@@ -169,6 +206,7 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 	}
 
 	log.Info("fix started", "head", pr.HeadSHA, "reviews", len(pending), "checks", len(check))
+	status.Update(ctx, func(j *status.Job) { j.Findings, j.HasCheck = findings(pending), len(check) > 0 })
 	change, err := p.Agent.Fix(ctx, pr, Input(pr, pending), check)
 	var refusal Refusal
 	if errors.As(err, &refusal) {
@@ -195,10 +233,12 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 	if latest.State != "open" || latest.Draft {
 		return "修正の間に PR が閉じられたか draft になったので、push しませんでした。", false
 	}
+	status.Update(ctx, func(j *status.Job) { j.Stage = status.StagePush })
 	if err := p.Pusher.Push(ctx, change.GitDir, pr, change.Commit); err != nil {
 		return p.failed(ctx, log, "push に失敗しました", err), false
 	}
 	log.Info("fix pushed", "commit", change.Commit, "files", len(change.Files))
+	setResult(ctx, status.Result{Kind: status.ResultPushed, Commit: change.Commit})
 	left := p.reply(ctx, log, pr.Ref, pending, change.Result.Replies)
 	return fmt.Sprintf("%s に push しました（%.8s）。\n%s", pr.HeadBranch, change.Commit, report(change.Result, left)), true
 }
@@ -207,6 +247,7 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 // 直した内容が届かない（push を断った・失敗した）ときは、返信が実際と食い違うので呼ばない。
 // 付けられなかった返信を返す（PR のコメントに書いて、対応の記録を失わないようにする）。
 func (p *Pipeline) reply(ctx context.Context, log *slog.Logger, ref forge.PRRef, pending []forge.PastReview, replies []Reply) []Reply {
+	status.Update(ctx, func(j *status.Job) { j.Stage = status.StageReply })
 	var left []Reply
 	for _, r := range replies {
 		var reviewID int64
@@ -234,9 +275,11 @@ func (p *Pipeline) reply(ctx context.Context, log *slog.Logger, ref forge.PRRef,
 func (p *Pipeline) failed(ctx context.Context, log *slog.Logger, what string, err error) string {
 	if ctx.Err() != nil {
 		log.Info("fix canceled", "err", err)
+		setResult(ctx, status.Result{Kind: status.ResultCanceled})
 		return "中断しました。もう一度担当者に追加すればやり直せます。"
 	}
 	log.Error(what, "err", err)
+	setResult(ctx, status.Result{Kind: status.ResultFailed, Text: status.Clip(what+": "+err.Error(), 500)})
 	return fmt.Sprintf("%s。\n\n```\n%s\n```", what, err)
 }
 

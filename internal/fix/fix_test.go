@@ -111,6 +111,7 @@ func TestClaudeCommand(t *testing.T) {
 	got := claudeCommand("/bin/claude", "sonnet", "it's")
 	for _, want := range []string{"'/bin/claude' -p", "--model 'sonnet'", "--restricted", "--safe-mode", "--strict-mcp-config",
 		"--tools Read,Grep,Glob,Edit,Write", "--permission-mode acceptEdits", "--permission-prompts none", "--no-session-persistence",
+		"--output-format stream-json --verbose",
 		`'it'\''s' < /dev/null`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("command %q lacks %q", got, want)

@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status/statustest"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
 )
 
@@ -546,4 +548,134 @@ func TestCheckFromBase(t *testing.T) {
 			t.Errorf("agent=%d push=%v comments=%q", a.calls, p.pushed, f.comments)
 		}
 	})
+}
+
+// recorded は Handle を Board に通して走らせ、エージェントと push が見た記録と、最後の記録（なければ nil）を返す。
+func recorded(t *testing.T, f *fakeForge, a *fakeAgent, ev webhook.Event, cancelFirst bool) (inAgent, inPush, last *status.Job) {
+	t.Helper()
+	s := statustest.Run(t, ev.Job(), func(ctx context.Context, b *status.Board) {
+		if cancelFirst {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			cancel()
+		}
+		see := func(to **status.Job) func() {
+			return func() {
+				s, _ := b.Snapshot()
+				*to = &s.Running[0]
+			}
+		}
+		pl := &Pipeline{
+			Forge: f, Agent: &spyAgent{a, see(&inAgent)}, Pusher: &spyPusher{see(&inPush)},
+			Fixer: "fixer", Reviewer: "reviewer", Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		pl.Handle(ctx, ev)
+	})
+	if len(s.Recent) == 1 {
+		last = &s.Recent[0]
+	}
+	return inAgent, inPush, last
+}
+
+type spyAgent struct {
+	*fakeAgent
+	see func()
+}
+
+func (a *spyAgent) Fix(ctx context.Context, pr forge.PullRequest, input string, check []string) (Change, error) {
+	a.see()
+	return a.fakeAgent.Fix(ctx, pr, input, check)
+}
+
+type spyPusher struct{ see func() }
+
+func (p *spyPusher) Push(context.Context, string, forge.PullRequest, string) error {
+	p.see()
+	return nil
+}
+
+func TestRecordsFixResult(t *testing.T) {
+	assignedEv := webhook.Event{Ref: openPR.Ref, Trigger: status.TriggerAssigned, Sender: "kaji"}
+	for _, c := range []struct {
+		name   string
+		forge  *fakeForge
+		agent  *fakeAgent
+		cancel bool
+		want   *status.Result // nil なら最近の結果に載らない
+	}{
+		{"push", &fakeForge{prs: []forge.PullRequest{openPR}, reviews: pendingReview}, &fakeAgent{change: goodChange}, false,
+			&status.Result{Kind: status.ResultPushed, Commit: "c1"}},
+		{"指摘なし", &fakeForge{prs: []forge.PullRequest{openPR}}, &fakeAgent{}, false,
+			&status.Result{Kind: status.ResultNotPushed, Text: "直す指摘がありません（未解消の行コメントも、変更要求の本文もありません）。"}},
+		{"断った", &fakeForge{prs: []forge.PullRequest{openPR}, reviews: pendingReview}, &fakeAgent{err: Refusal{Reason: "だめ\n出力"}}, false,
+			&status.Result{Kind: status.ResultNotPushed, Text: "だめ"}},
+		{"失敗", &fakeForge{prs: []forge.PullRequest{openPR}, reviews: pendingReview}, &fakeAgent{err: errors.New("落ちた")}, false,
+			&status.Result{Kind: status.ResultFailed, Text: "修正に失敗しました: 落ちた"}},
+		{"PR を取れない", &fakeForge{prs: []forge.PullRequest{openPR}, prErrAt: 1}, &fakeAgent{}, false,
+			&status.Result{Kind: status.ResultFailed, Text: "get pull request: api down"}},
+		{"中断", &fakeForge{prs: []forge.PullRequest{openPR}, reviews: pendingReview}, &fakeAgent{wait: true}, true,
+			&status.Result{Kind: status.ResultCanceled}},
+		{"担当でない", &fakeForge{prs: []forge.PullRequest{notAssigned}}, &fakeAgent{}, false, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, _, last := recorded(t, c.forge, c.agent, assignedEv, c.cancel)
+			if last == nil || c.want == nil {
+				if last != nil || c.want != nil {
+					t.Fatalf("last = %+v, want %+v", last, c.want)
+				}
+				return
+			}
+			if !reflect.DeepEqual(last.Result, c.want) {
+				t.Errorf("result = %+v, want %+v", last.Result, c.want)
+			}
+		})
+	}
+}
+
+func TestRecordsFixProgress(t *testing.T) {
+	f := &fakeForge{
+		prs: []forge.PullRequest{notAssigned}, reviews: pendingReview,
+		existing: atLimit()[:1], files: map[string]string{":" + CheckFile: "go test ./...\n"},
+	}
+	ev := webhook.Event{Ref: openPR.Ref, Auto: true, RequestedBy: "Reviewer", Trigger: status.TriggerChangesRequested, Sender: "Reviewer"}
+	inAgent, inPush, last := recorded(t, f, &fakeAgent{change: goodChange}, ev, false)
+
+	want := status.Trigger{Kind: status.TriggerChangesRequested, By: "Reviewer", Round: 2, MaxRounds: 3}
+	if inAgent.Trigger != want {
+		t.Errorf("trigger = %+v, want %+v", inAgent.Trigger, want)
+	}
+	if !inAgent.HasCheck || !reflect.DeepEqual(inAgent.Findings, []status.Finding{{Author: "reviewer", Text: "直して"}}) {
+		t.Errorf("job = %+v", inAgent)
+	}
+	if inPush.Stage != status.StagePush || last.Stage != status.StageReply {
+		t.Errorf("stage = %q, %q", inPush.Stage, last.Stage)
+	}
+
+	// 人の変更要求は回数を数えない
+	ev.RequestedBy = "kaji"
+	f = &fakeForge{prs: []forge.PullRequest{notAssigned}, reviews: pendingReview, existing: atLimit()[:1]}
+	if inAgent, _, _ := recorded(t, f, &fakeAgent{change: goodChange}, ev, false); inAgent.Trigger.Round != 0 || inAgent.HasCheck {
+		t.Errorf("job = %+v", inAgent)
+	}
+}
+
+func TestFindings(t *testing.T) {
+	got := findings([]forge.PastReview{
+		{Author: "reviewer", Body: "全体の話\n続き", Comments: []forge.PastComment{
+			{Author: "reviewer", Path: "a.go", Line: 3, Body: "🔴 Critical: 落ちる\n\n直し方"},
+			{Author: "agent", Path: "a.go", Line: 3, Body: "あとで直します"},
+		}},
+		{Author: "kaji", Comments: []forge.PastComment{
+			{Author: "kaji", Path: "a.go", Line: 3, Body: "まだ？"},
+			{Author: "kaji", Path: "a.go", Line: 9, Body: strings.Repeat("あ", 300)},
+		}},
+	})
+	want := []status.Finding{
+		{Author: "reviewer", Text: "全体の話"},
+		{Path: "a.go", Line: 3, Author: "reviewer", Text: "🔴 Critical: 落ちる"},
+		{Path: "a.go", Line: 9, Author: "kaji", Text: strings.Repeat("あ", 200) + "…"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("findings = %+v", got)
+	}
 }

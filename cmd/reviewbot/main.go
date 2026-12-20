@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +20,7 @@ import (
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/prep"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/queue"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/runner"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
 )
 
@@ -135,6 +137,7 @@ func run() error {
 	pl.Reviewer = cfg.Reviewer
 	q := queue.New()
 	q.Workers = cfg.Workers
+	board := status.New("reviewbot", cfg.Workers)
 	queueDone := make(chan struct{})
 	go func() {
 		q.Run(ctx)
@@ -149,9 +152,10 @@ func run() error {
 		},
 		Log: log,
 		Enqueue: func(ev webhook.Event) {
-			q.Submit(ev.Ref.Key(), func(ctx context.Context) { pl.Handle(ctx, ev) })
+			board.Submit(q, ev.Ref.Key(), ev.Job(), func(ctx context.Context) { pl.Handle(ctx, ev) })
 		},
 	})
+	board.Register(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
@@ -162,6 +166,8 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
+		// 停止で、つながったままの /status/events を終わらせる
+		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	errc := make(chan error, 1)
 	go func() {

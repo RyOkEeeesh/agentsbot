@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
 )
 
 // Orca は Orca のエージェントにレビューさせる。
@@ -29,7 +31,9 @@ type Orca struct {
 	Model   string        // 空ならエージェントの既定のモデル
 	Timeout time.Duration // 1 件のレビューにかけてよい時間
 	Poll    time.Duration // 結果ファイルを見に行く間隔
-	Log     *slog.Logger
+	// ExitGrace は、結果が書かれたあと、使用トークンの合計が出るまで待つ時間の上限。
+	ExitGrace time.Duration
+	Log       *slog.Logger
 
 	// run はコマンドを実行する（テストで差し替える）。
 	run func(ctx context.Context, dir, name string, args ...string) ([]byte, error)
@@ -39,7 +43,7 @@ var _ Runner = (*Orca)(nil)
 
 func NewOrca(bin, model string, timeout time.Duration, log *slog.Logger) *Orca {
 	home, _ := os.UserHomeDir() // 取れなければ Review がエラーにする
-	return &Orca{Bin: bin, Home: home, Model: model, Timeout: timeout, Poll: 5 * time.Second, Log: log, run: runCmd}
+	return &Orca{Bin: bin, Home: home, Model: model, Timeout: timeout, Poll: 5 * time.Second, ExitGrace: 30 * time.Second, Log: log, run: runCmd}
 }
 
 func runCmd(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
@@ -86,6 +90,7 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	defer done()
+	status.Update(ctx, func(j *status.Job) { j.Stage = status.StageAI })
 	var r Result
 	err = o.Wait(ctx, filepath.Join(wt, ResultFile), filepath.Join(wt, ExitFile), func(data []byte) (err error) {
 		if r, err = ParseResult(data); err != nil {
@@ -197,11 +202,16 @@ var ErrBadResult = errors.New("agent wrote a bad result")
 // Wait は結果ファイルが現れるまで待ち、parse に渡す。parse が続けて 2 回失敗したら諦める
 // （エージェントには tmp に書いてから mv するよう頼んでいるので、普通は書きかけを読まない）。
 // エージェントが終わって（exitPath が書かれて）結果がなければ、タイムアウトを待たずに諦める。
+// 待つ間、exitPath の隣の progress（ProgressFile）に書かれた観点の番号と、UsageFile の使用トークンを画面に出す。
 func (o *Orca) Wait(ctx context.Context, resultPath, exitPath string, parse func([]byte) error) error {
 	var lastErr error
 	t := time.NewTicker(o.Poll)
 	defer t.Stop()
+	progress := filepath.Join(filepath.Dir(exitPath), filepath.Base(ProgressFile))
+	reportUsage := usageReporter(ctx, filepath.Join(filepath.Dir(exitPath), UsageFile))
 	for {
+		reportViewpoint(ctx, progress)
+		reportUsage()
 		// 終了を見た後に結果ファイルを読むので、終了の直前に書かれた結果は取りこぼさない
 		code, exitErr := readRegular(exitPath)
 		if exitErr != nil && !errors.Is(exitErr, os.ErrNotExist) {
@@ -210,6 +220,7 @@ func (o *Orca) Wait(ctx context.Context, resultPath, exitPath string, parse func
 		if data, err := readRegular(resultPath); err == nil {
 			err := parse(data)
 			if err == nil {
+				o.settleUsage(ctx, exitPath, reportUsage)
 				return nil
 			}
 			if lastErr != nil {
@@ -221,6 +232,7 @@ func (o *Orca) Wait(ctx context.Context, resultPath, exitPath string, parse func
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		} else if exitErr == nil && len(code) > 0 { // 空ならシェルが書いている途中
+			o.settleUsage(ctx, exitPath, reportUsage)
 			return fmt.Errorf("%w (exit %s)", ErrNoResult, bytes.TrimSpace(code))
 		}
 		select {
@@ -231,6 +243,74 @@ func (o *Orca) Wait(ctx context.Context, resultPath, exitPath string, parse func
 			return ctx.Err()
 		case <-t.C:
 		}
+	}
+}
+
+// usageReporter は path の使用トークンを読んで記録する関数を返す。戻り値は、最後の合計まで読めたか。
+// サイズと更新時刻が前に読んだときと同じなら、読み直さない。
+// shortcut: 変わっていればファイル全体を読む。出力が何十 MB にもなるなら、続きから読むようにする。
+func usageReporter(ctx context.Context, path string) func() bool {
+	set := status.UsageSetter(ctx)
+	var (
+		lastSize int64 = -1
+		lastMod  time.Time
+		lastDone bool
+	)
+	return func() bool {
+		st, err := os.Lstat(path)
+		if err != nil || !st.Mode().IsRegular() {
+			return false
+		}
+		if st.Size() == lastSize && st.ModTime().Equal(lastMod) {
+			return lastDone
+		}
+		data, err := readRegular(path)
+		if err != nil {
+			return false
+		}
+		u, done := parseUsage(data)
+		lastSize, lastMod, lastDone = st.Size(), st.ModTime(), done
+		if u != (status.Usage{}) {
+			set(u)
+		}
+		return done
+	}
+}
+
+// settleUsage は、エージェントが最後の一言を終えて使用トークンの合計を出すのを ExitGrace まで待つ。
+// 合計を出さずに終わることもあるので、終了コードが書かれていれば少しだけ待って諦める（tee は終了コードより遅れて書くことがある）。
+// 制限時間が近ければ待たない（使い切ると、このあとの commit などが失敗する）。
+func (o *Orca) settleUsage(ctx context.Context, exitPath string, report func() bool) {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 2*o.ExitGrace {
+		report()
+		return
+	}
+	grace := time.After(o.ExitGrace)
+	for exited := 0; !report() && exited < 2; {
+		if _, err := os.Lstat(exitPath); err == nil {
+			exited++
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-grace:
+			return
+		case <-time.After(min(o.Poll, 200*time.Millisecond)):
+		}
+	}
+}
+
+// maxProgressBytes は ProgressFile から読む上限。書かれるのは数字 1 つだけ。
+const maxProgressBytes = 64
+
+// reportViewpoint は path に 1〜4 が書いてあれば、今の観点として記録する。自己申告なので、それ以外は無視する。
+func reportViewpoint(ctx context.Context, path string) {
+	data, err := readRegularMax(path, maxProgressBytes)
+	if err != nil {
+		return
+	}
+	if s := string(bytes.TrimSpace(data)); len(s) == 1 && s[0] >= '1' && s[0] <= '4' {
+		status.Update(ctx, func(j *status.Job) { j.Viewpoint = int(s[0] - '0') })
 	}
 }
 
@@ -295,6 +375,11 @@ func (o *Orca) RemoveWorkspace(ws Workspace) {
 // symlink（外のファイルを読む）に差し替えられうる。開くときに拒否して、確認と読み取りの間の差し替えも防ぐ。
 // shortcut: .review 自体が symlink なのは見ない（中身は元から信用しない）。unix 専用、他 OS に出すなら分ける。
 func readRegular(path string) ([]byte, error) {
+	return readRegularMax(path, math.MaxInt64)
+}
+
+// readRegularMax は readRegular と同じで、先頭の limit バイトまでしか読まない。
+func readRegularMax(path string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -305,5 +390,5 @@ func readRegular(path string) ([]byte, error) {
 	} else if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
 	}
-	return io.ReadAll(f)
+	return io.ReadAll(io.LimitReader(f, limit))
 }

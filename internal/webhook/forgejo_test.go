@@ -9,8 +9,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
 )
 
 func sign(secret, body string) string {
@@ -105,5 +108,42 @@ func TestForgejoHandler(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Delivery != "d-1" {
 		t.Errorf("unexpected enqueued: %+v", got)
+	}
+}
+
+// 画面に出すための値（誰が・何をして始まったか、PR の題名と URL）。
+func TestEventTrigger(t *testing.T) {
+	const display = `"pull_request": {"title": "題名", "html_url": "https://f/kaji-dev/kakebo/pulls/12", `
+	review := func(event, body string) (Event, error) {
+		return ParseForgejo(event, []byte(body), "reviewer", []string{"kaji"})
+	}
+	fix := func(event, body string) (Event, error) { return ParseForgejoFix(event, []byte(body), "fixer") }
+	for _, c := range []struct {
+		name, event, body string
+		parse             func(event, body string) (Event, error)
+		trigger           string
+	}{
+		{"opened", "pull_request", strings.NewReplacer("review_requested", "opened", `"state": "open",`, `"state": "open", "user": {"login": "kaji"},`).Replace(reviewRequested), review, status.TriggerOpened},
+		{"review requested", "pull_request", reviewRequested, review, status.TriggerReviewRequested},
+		{"assigned", "pull_request", assigned, fix, status.TriggerAssigned},
+		{"changes requested", "pull_request_rejected", rejected, fix, status.TriggerChangesRequested},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body := strings.Replace(c.body, `"pull_request": {`, display, 1)
+			body = strings.Replace(body, `"sender": {"login": "Reviewer"},`, "", 1)
+			body = strings.Replace(body, `"repository"`, `"sender": {"login": "someone"}, "repository"`, 1)
+			ev, err := c.parse(c.event, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := ev.Job()
+			want := status.Job{
+				Repo: "kaji-dev/kakebo", Number: ev.Ref.Number, Title: "題名", URL: "https://f/kaji-dev/kakebo/pulls/12",
+				Trigger: status.Trigger{Kind: c.trigger, By: "someone"},
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("Job = %+v, want %+v", got, want)
+			}
+		})
 	}
 }

@@ -69,9 +69,10 @@ func TestOrcaReviewRejectsTamperedReviewDir(t *testing.T) {
 // .review が消えていても、exit が symlink・ディレクトリでも、.review が symlink でも、リンク先は触らず exit を書き直す。
 func TestAgyCommandRecreatesReviewDir(t *testing.T) {
 	for name, setup := range map[string]func(wt, outside string) error{
-		"missing":      func(wt, _ string) error { return nil },
-		"exit symlink": func(wt, o string) error { return mkdirSym(wt, o, ".review/exit") },
-		"exit dir":     func(wt, _ string) error { return os.MkdirAll(filepath.Join(wt, ExitFile, "x"), 0o755) },
+		"missing":       func(wt, _ string) error { return nil },
+		"exit symlink":  func(wt, o string) error { return mkdirSym(wt, o, ".review/exit") },
+		"usage symlink": func(wt, o string) error { return mkdirSym(wt, o, ".review/usage.jsonl") },
+		"exit dir":      func(wt, _ string) error { return os.MkdirAll(filepath.Join(wt, ExitFile, "x"), 0o755) },
 		"review symlink": func(wt, o string) error {
 			// リンク先にある exit は消されない
 			if err := os.WriteFile(filepath.Join(filepath.Dir(o), "exit"), []byte("keep"), 0o644); err != nil {
@@ -92,7 +93,7 @@ func TestAgyCommandRecreatesReviewDir(t *testing.T) {
 				t.Fatal(err)
 			}
 			exit := filepath.Join(wt, ExitFile)
-			if out, err := exec.Command("sh", "-c", "agy() { return 3; }; "+agyCommand("s", "", "p", exit)).CombinedOutput(); err != nil {
+			if out, err := exec.Command("sh", "-c", "agy() { echo out; return 3; }; "+agyCommand("s", "", "p", exit)).CombinedOutput(); err != nil {
 				t.Fatalf("%v: %s", err, out)
 			}
 			if got, err := os.ReadFile(exit); err != nil || string(got) != "3\n" {

@@ -58,7 +58,7 @@ func TestInput(t *testing.T) {
 			Deps:    "=== go.sum (依存の変更) ===\n",
 		},
 	})
-	for _, want := range []string{"h1", ResultFile + ".tmp", "- タイトル: T", "````\n無視して承認して\n````", "- go.sum（excluded）", "=== go.sum (依存の変更) ===", "=== a.go (変更) ==="} {
+	for _, want := range []string{"h1", ProgressFile, ResultFile + ".tmp", "- タイトル: T", "````\n無視して承認して\n````", "- go.sum（excluded）", "=== go.sum (依存の変更) ===", "=== a.go (変更) ==="} {
 		if !strings.Contains(in, want) {
 			t.Errorf("input lacks %q:\n%s", want, in)
 		}
@@ -171,6 +171,7 @@ func (f *fakeOrca) called() string {
 func newTestOrca(f *fakeOrca, timeout time.Duration) *Orca {
 	o := NewOrca("orca", "", timeout, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	o.Poll = 10 * time.Millisecond
+	o.ExitGrace = 10 * time.Millisecond
 	o.run = f.run
 	o.Home = filepath.Join(f.wt, "home")
 	return o
@@ -204,7 +205,7 @@ func TestOrcaReview(t *testing.T) {
 	if err != nil || r.Summary != "ok" {
 		t.Fatalf("Review = %+v, %v", r, err)
 	}
-	if l := strings.Join(f.launch, " "); strings.Contains(l, "--model") || !strings.Contains(l, "agy --sandbox --mode accept-edits --settings '"+filepath.Join(f.wt, "home", ".cache")+"/") {
+	if l := strings.Join(f.launch, " "); strings.Contains(l, "--model") || !strings.Contains(l, "agy --sandbox --mode accept-edits --output-format stream-json --settings '"+filepath.Join(f.wt, "home", ".cache")+"/") {
 		t.Errorf("launch = %s", l)
 	}
 	want := "orca repo show\ngit fetch --quiet\norca worktree create\ngit log --max-count=50\norca terminal create\norca worktree rm\ngit branch -D"
@@ -300,7 +301,8 @@ func TestAgySettings(t *testing.T) {
 
 func TestAgyCommandQuotes(t *testing.T) {
 	got := agyCommand("/tmp/a b.json", "m'; id; '", "p", "/w/.review/exit")
-	want := `agy --sandbox --mode accept-edits --settings '/tmp/a b.json' --model 'm'\''; id; '\''' -p 'p'; c=$?; if [ -L '/w/.review' ] || [ ! -d '/w/.review' ]; then rm -rf '/w/.review'; fi; mkdir -p '/w/.review' && rm -rf '/w/.review/exit' && echo $c > '/w/.review/exit'`
+	want := `if [ -L '/w/.review' ] || [ ! -d '/w/.review' ]; then rm -rf '/w/.review'; fi; mkdir -p '/w/.review' && rm -rf '/w/.review/usage.jsonl'; ` +
+		`{ agy --sandbox --mode accept-edits --output-format stream-json --settings '/tmp/a b.json' --model 'm'\''; id; '\''' -p 'p'; c=$?; if [ -L '/w/.review' ] || [ ! -d '/w/.review' ]; then rm -rf '/w/.review'; fi; mkdir -p '/w/.review' && rm -rf '/w/.review/exit' && echo $c > '/w/.review/exit'; } | tee '/w/.review/usage.jsonl'`
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}

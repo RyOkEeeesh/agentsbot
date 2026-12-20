@@ -21,6 +21,7 @@ internal/prep/      diff の解析・除外・行番号付きの本文・サイ�
 internal/runner/    エージェントにレビューを頼み、結果の JSON を受け取る（Orca 経由）
 internal/queue/     ジョブの並列実行（別の PR は REVIEWBOT_WORKERS 本まで並列、同じ PR は直列。同じ PR の新しい依頼が来たら実行中のものをキャンセル）
 internal/pipeline/  1 件の依頼の処理（途中で head が動いたらやり直す）
+internal/status/    今なにをしているか（実行中・待ち・最近の結果）を持ち、JSON と SSE で返す
 internal/fix/       修正 bot の処理（直す指摘の選び出し・commit・push 前の確認・push）
 ```
 
@@ -63,7 +64,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments` / `unresolved`）を読む
 5. 終わったら（失敗・キャンセル・タイムアウトでも）`orca worktree rm` でワークスペースを消す
 
-- ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。端末には途中経過は出ず、最後の出力だけが出る
+- ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。端末には agy の出力（1 行 1 つの JSON、`--output-format stream-json`）がそのまま流れる。同じものを `.review/usage.jsonl` にも書き、使用トークンを読む
 - 観点は Claude Code の pr-review-toolkit に合わせる（バグ・型設計／エラー処理・セキュリティ／テスト／簡素化・ドキュメント）。指摘には 🔴 Critical / 🟡 Warning / 🔵 Suggestion を付ける。プロンプトは `internal/runner/runner.go` の `Input`
 - 🔴 / 🟡 / 🔵 のどれかがあれば `request_changes`（変更を要求）、指摘も未解消もなければ承認として投稿する
 - agy が結果を書かずに終わったら（起動の失敗も含む）、タイムアウトを待たずに失敗にする。終了はシェルが `.review/exit` に書く
@@ -356,6 +357,79 @@ systemctl --user enable --now fixbot
 
 Forgejo では、組織の webhook を 1 つ足す（送り先 `https://fixbot.kaji.fyi/webhook/forgejo`、シークレットは `FIXBOT_WEBHOOK_SECRET`、トリガーはカスタムイベントで「Pull Request Assigned」と「Pull Request Reviewed」）。
 `fixer` には、対象のリポジトリへの書き込み（push・コメント・担当者の変更・レビューの依頼）が要る。
+
+## 状態の API
+
+reviewbot（8080）と fixbot（8081）は、今なにをしているかを同じ形で返す。画面は別のリポジトリで作る。
+
+- `GET /status`: 今の状態の JSON
+- `GET /status/events`: SSE。つないだ直後と状態が変わるたびに、`/status` と同じ JSON をまるごと `data:` で送る。変化がなければ 15 秒ごとに `: ping`
+
+```json
+{
+  "bot": "fixbot",
+  "workers": 1,
+  "now": "2026-12-20T03:00:40Z",
+  "running": [
+    {
+      "repo": "kaji-dev/kakebo", "number": 283, "title": "日付の入力", "url": "https://forgejo.kaji.fyi/kaji-dev/kakebo/pulls/283",
+      "trigger": {"kind": "changes_requested", "by": "reviewer", "round": 2, "maxRounds": 3},
+      "queuedAt": "2026-12-20T03:00:00Z", "startedAt": "2026-12-20T03:00:00Z",
+      "stage": "check", "retry": 1, "maxRetries": 2, "agent": "claude", "hasCheck": true,
+      "findings": [{"path": "src/date.ts", "line": 42, "author": "reviewer", "text": "🔴 Critical: 月末で日付がずれる"}],
+      "usage": {"input": 1921, "cacheRead": 11896, "output": 91}
+    }
+  ],
+  "waiting": [
+    {
+      "repo": "kaji-dev/kakebo", "number": 289, "title": "確認を CI とそろえる", "url": "https://forgejo.kaji.fyi/kaji-dev/kakebo/pulls/289",
+      "trigger": {"kind": "assigned", "by": "kaji"}, "queuedAt": "2026-12-20T03:00:30Z"
+    }
+  ],
+  "recent": [
+    {
+      "repo": "kaji-dev/kakebo", "number": 240, "title": "明細の行", "url": "https://forgejo.kaji.fyi/kaji-dev/kakebo/pulls/240",
+      "trigger": {"kind": "assigned", "by": "kaji"},
+      "queuedAt": "2026-12-20T02:50:00Z", "startedAt": "2026-12-20T02:50:00Z", "finishedAt": "2026-12-20T02:51:30Z",
+      "stage": "reply", "agent": "claude",
+      "findings": [{"path": "src/Row.tsx", "line": 12, "author": "reviewer", "text": "🟡 Warning: 見出しがない"}],
+      "result": {"kind": "pushed", "commit": "cffce0035d35c40e3a9c1980e666783308dec511"}
+    }
+  ]
+}
+```
+
+| 項目 | 値 |
+|---|---|
+| `trigger.kind` | `opened`（PR を作った）・`review_requested`・`changes_requested`・`assigned`。`by` は webhook を起こした人。fixbot も手元のセッションも `agent` なので、どちらかは分からない。`round` は reviewer bot の変更要求で自動に直すときだけ |
+| `stage` | レビュー: `prepare` → `ai` → `post`。修正: `prepare` → `ai` → `check`（`hasCheck` のとき）→ `push` → `reply`。やり直すと前に戻り、`retry` が増える |
+| `viewpoint` | レビュー中の観点 1〜4（`input.md` の「レビューの観点」の番号）。AI の自己申告なので、出ないことも順番が前後することもある |
+| `agent` | 修正役の AI。`claude` か、切り替わったあとの `agy` |
+| `usage` | 使用トークン。実行中は途中の数で、AI が終わると合計になる。`input` はキャッシュに書いた分を含み、キャッシュから読んだ分（`cacheRead`）を含まない。`output` は思考の分を含む。やり直しと agy への切り替えの分も足す。時間切れや壊れた結果で終わった起動は、途中までの数になる |
+| `result.kind` | `approved`・`changes_requested`（`comments` が件数。直っていない前の指摘も数える）・`pushed`（`commit`）・`not_pushed`・`failed`・`canceled`。`text` は push しなかった理由かエラー |
+
+- `running` は始まった順、`waiting` は走る順、`recent` は新しい順で 50 件まで。メモリだけなので、再起動で消える（ログには残る。使用トークンも `review posted` と `fix finished` の `tokens.*` に出る）
+- 値が空や 0 の項目は出ない（`title`・`url`・`trigger.by` と `usage` の中は、空や 0 でも出る）。時刻は RFC 3339 で、小数の秒と時差が付くことがある。経過時間は自分の時計ではなく `now` と比べる
+- 文言は画面側が持つ。`title`・`text` は人や AI が書いた文章なので、HTML として扱わない
+
+ログインはなく、private リポジトリの指摘が出るので、**家のネットワークの外に出さない**。`reviewbot.kaji.fyi` と `fixbot.kaji.fyi` は `/webhook/` だけのままにし、画面用のホスト名（DNS は 192.168.0.201）を分ける。画面と同じホスト名に置くので、CORS の設定は要らない。
+
+```caddy
+@bots host bots.kaji.fyi
+handle @bots {
+    @reviewbotStatus path /api/reviewbot/status /api/reviewbot/status/events
+    handle @reviewbotStatus {
+        uri strip_prefix /api/reviewbot
+        reverse_proxy 192.168.0.203:8080
+    }
+    @fixbotStatus path /api/fixbot/status /api/fixbot/status/events
+    handle @fixbotStatus {
+        uri strip_prefix /api/fixbot
+        reverse_proxy 192.168.0.203:8081
+    }
+    respond 404
+}
+```
 
 ## 開発
 

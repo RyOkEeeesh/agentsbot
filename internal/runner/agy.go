@@ -60,7 +60,7 @@ func agySettings(home string) ([]byte, error) {
 
 // agyCommand は Orca の端末で実行する行を作る。-p は確認が要る操作を待たずに拒否して終わる。
 func agyCommand(settingsPath, model, prompt, exitFile string) string {
-	c := "agy --sandbox --mode accept-edits --settings " + ShellQuote(settingsPath)
+	c := "agy --sandbox --mode accept-edits --output-format stream-json --settings " + ShellQuote(settingsPath)
 	if model != "" {
 		c += " --model " + ShellQuote(model)
 	}
@@ -69,10 +69,13 @@ func agyCommand(settingsPath, model, prompt, exitFile string) string {
 
 // WithExitFile は command の終了コードをシェルが exitFile（絶対パス）に書くようにする。エージェントが起動できなくても分かる。
 // エージェントが置き場所を壊していても書けるよう、直前に、ディレクトリでない・symlink の親を消して mkdir -p し、古い exitFile を消す（symlink の先は書かない）。
+// 出力は端末に出しながら、同じディレクトリの UsageFile にも書く（トークン数を読むため）。こちらも起動の前に同じように作り直す。
 func WithExitFile(command, exitFile string) string {
 	d := ShellQuote(filepath.Dir(exitFile))
 	f := ShellQuote(exitFile)
-	return command + "; c=$?; if [ -L " + d + " ] || [ ! -d " + d + " ]; then rm -rf " + d + "; fi; mkdir -p " + d + " && rm -rf " + f + " && echo $c > " + f
+	u := ShellQuote(filepath.Join(filepath.Dir(exitFile), UsageFile))
+	dir := "if [ -L " + d + " ] || [ ! -d " + d + " ]; then rm -rf " + d + "; fi; mkdir -p " + d
+	return dir + " && rm -rf " + u + "; { " + command + "; c=$?; " + dir + " && rm -rf " + f + " && echo $c > " + f + "; } | tee " + u
 }
 
 // ShellQuote は s を sh の 1 つの引数にする。

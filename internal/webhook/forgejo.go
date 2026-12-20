@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
 )
 
 // maxBodyBytes を超える webhook は受け付けない。
@@ -28,6 +29,20 @@ type Event struct {
 	Auto bool
 	// RequestedBy は変更要求を出した人（Auto のときだけ）。直したらこの人に再レビューを依頼する。
 	RequestedBy string
+
+	// 以下は画面に出すためだけの値で、空でもよい。
+	Trigger string // status.Trigger* のどれか
+	Sender  string // webhook を起こした人
+	Title   string // PR の題名
+	URL     string // ブラウザで開く PR のページ
+}
+
+// Job は画面に出す記録の初期値を返す。
+func (e Event) Job() status.Job {
+	return status.Job{
+		Repo: e.Ref.Owner + "/" + e.Ref.Repo, Number: e.Ref.Number, Title: e.Title, URL: e.URL,
+		Trigger: status.Trigger{Kind: e.Trigger, By: e.Sender},
+	}
 }
 
 // ErrIgnored は検証は通ったが、レビュー対象ではないイベント。
@@ -53,9 +68,11 @@ type forgejoPayload struct {
 		Login string `json:"login"`
 	} `json:"requested_reviewer"`
 	PullRequest *struct {
-		State string `json:"state"`
-		Draft bool   `json:"draft"`
-		Head  struct {
+		State   string `json:"state"`
+		Draft   bool   `json:"draft"`
+		Title   string `json:"title"`
+		HTMLURL string `json:"html_url"`
+		Head    struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
 		Assignees []struct {
@@ -92,7 +109,7 @@ func ParseForgejo(eventHeader string, body []byte, reviewer string, autoAuthors 
 	if p.Action == "opened" && p.PullRequest != nil {
 		for _, a := range autoAuthors {
 			if strings.EqualFold(a, p.PullRequest.User.Login) {
-				return openPR(p)
+				return openPR(p, status.TriggerOpened)
 			}
 		}
 	}
@@ -102,7 +119,7 @@ func ParseForgejo(eventHeader string, body []byte, reviewer string, autoAuthors 
 	if p.RequestedReviewer == nil || !strings.EqualFold(p.RequestedReviewer.Login, reviewer) {
 		return Event{}, ErrIgnored{Reason: "requested reviewer is not " + reviewer}
 	}
-	return openPR(p)
+	return openPR(p, status.TriggerReviewRequested)
 }
 
 // ParseForgejoFix は修正 bot が受けるイベントを Event に変換する。対象外なら ErrIgnored を返す。
@@ -132,7 +149,7 @@ func ParseForgejoFix(eventHeader string, body []byte, fixer string) (Event, erro
 		if !strings.EqualFold(p.PullRequest.User.Login, fixer) {
 			return Event{}, ErrIgnored{Reason: "pull request by " + p.PullRequest.User.Login}
 		}
-		ev, err := openPR(p)
+		ev, err := openPR(p, status.TriggerChangesRequested)
 		ev.Auto, ev.RequestedBy = true, p.Sender.Login
 		return ev, err
 	}
@@ -141,14 +158,14 @@ func ParseForgejoFix(eventHeader string, body []byte, fixer string) (Event, erro
 	}
 	for _, a := range p.PullRequest.Assignees {
 		if strings.EqualFold(a.Login, fixer) {
-			return openPR(p)
+			return openPR(p, status.TriggerAssigned)
 		}
 	}
 	return Event{}, ErrIgnored{Reason: fixer + " is not assigned"}
 }
 
 // openPR は open で draft でない PR のイベントだけを Event にする。
-func openPR(p forgejoPayload) (Event, error) {
+func openPR(p forgejoPayload, trigger string) (Event, error) {
 	if p.PullRequest == nil {
 		return Event{}, errors.New("payload has no pull_request")
 	}
@@ -169,6 +186,10 @@ func openPR(p forgejoPayload) (Event, error) {
 			Number: p.Number,
 		},
 		HeadSHA: p.PullRequest.Head.SHA,
+		Trigger: trigger,
+		Sender:  p.Sender.Login,
+		Title:   p.PullRequest.Title,
+		URL:     p.PullRequest.HTMLURL,
 	}, nil
 }
 

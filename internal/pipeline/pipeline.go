@@ -14,6 +14,7 @@ import (
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/prep"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/runner"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
 )
 
@@ -58,14 +59,23 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 		p.markDone(ev.Delivery)
 	case errors.Is(err, context.Canceled):
 		log.Info("review canceled (superseded or shutting down)")
+		setResult(ctx, status.Result{Kind: status.ResultCanceled})
 	default:
 		log.Error("review failed", "err", err)
+		setResult(ctx, status.Result{Kind: status.ResultFailed, Text: status.Clip(err.Error(), 500)})
 	}
+}
+
+func setResult(ctx context.Context, r status.Result) {
+	status.Update(ctx, func(j *status.Job) { j.Result = &r })
 }
 
 func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) error {
 	badResult := false
+	runs := 0 // attempt と違い、壊れた結果のやり直しも数える（画面に出す）
 	for attempt := 1; ; attempt++ {
+		status.Update(ctx, func(j *status.Job) { j.Stage, j.Viewpoint, j.Retry = status.StagePrepare, 0, runs })
+		runs++
 		pr, err := p.Forge.GetPullRequest(ctx, ref)
 		if err != nil {
 			return fmt.Errorf("get pull request: %w", err)
@@ -134,10 +144,17 @@ func (p *Pipeline) run(ctx context.Context, ref forge.PRRef, log *slog.Logger) e
 			return err
 		}
 
+		status.Update(ctx, func(j *status.Job) { j.Stage = status.StagePost })
 		if err := p.Forge.PostReview(ctx, ref, review); err != nil {
 			return fmt.Errorf("post review: %w", err)
 		}
-		log.Info("review posted", "head", pr.HeadSHA, "verdict", result.Verdict, "event", review.Event, "comments", len(review.Comments))
+		log.Info("review posted", "head", pr.HeadSHA, "verdict", result.Verdict, "event", review.Event, "comments", len(review.Comments), status.UsageAttr(ctx))
+		// 直っていない前の指摘は行コメントに出し直さないので、別に数える
+		done := status.Result{Kind: status.ResultChangesRequested, Comments: len(result.Comments) + len(result.Unresolved)}
+		if review.Event == forge.EventApprove {
+			done.Kind = status.ResultApproved
+		}
+		setResult(ctx, done)
 		return nil
 	}
 }

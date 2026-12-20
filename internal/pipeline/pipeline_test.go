@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/prep"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/runner"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status/statustest"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/webhook"
 )
 
@@ -381,5 +384,80 @@ func TestListReviewsFailureDoesNotPost(t *testing.T) {
 	p.Handle(context.Background(), webhook.Event{Ref: ref, Delivery: "d1"})
 	if len(fr.got) != 0 || len(ff.posted) != 0 || p.isDone("d1") {
 		t.Errorf("ran %d, posted %+v", len(fr.got), ff.posted)
+	}
+}
+
+// reviewFunc は関数を Runner にする。
+type reviewFunc func(ctx context.Context) (runner.Result, error)
+
+func (f reviewFunc) Review(ctx context.Context, _ runner.Request) (runner.Result, error) {
+	return f(ctx)
+}
+
+func TestRecordsResult(t *testing.T) {
+	ok := runner.Result{Verdict: "approve", Summary: "ok"}
+	two := runner.Result{Verdict: "request_changes", Summary: "x", Comments: []runner.Comment{{Path: "a.go", Line: 2, Body: "a"}, {Path: "a.go", Line: 40, Body: "b"}}}
+	// 前の指摘が直っていないだけの再レビュー。行コメントは出し直さないが、件数には数える
+	old := runner.Result{Verdict: "request_changes", Summary: "x", Unresolved: []string{"a.go:2 a", "a.go:40 b"}, Comments: []runner.Comment{{Path: "a.go", Line: 2, Body: "new"}}}
+	for _, c := range []struct {
+		name   string
+		draft  bool
+		result runner.Result
+		err    error
+		want   *status.Result // nil なら最近の結果に載らない
+	}{
+		{"承認", false, ok, nil, &status.Result{Kind: status.ResultApproved}},
+		{"指摘あり", false, two, nil, &status.Result{Kind: status.ResultChangesRequested, Comments: 2}},
+		{"未解消あり", false, old, nil, &status.Result{Kind: status.ResultChangesRequested, Comments: 3}},
+		{"失敗", false, runner.Result{}, errors.New("壊れた\n2 行目"), &status.Result{Kind: status.ResultFailed, Text: "run review: 壊れた"}},
+		{"中断", false, runner.Result{}, context.Canceled, &status.Result{Kind: status.ResultCanceled}},
+		{"draft", true, ok, nil, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := New(&fakeForge{heads: []string{"h1"}, draft: c.draft}, &fakeRunner{result: c.result, err: c.err}, quiet(), prep.Options{})
+			s := statustest.Run(t, status.Job{}, func(ctx context.Context, _ *status.Board) {
+				p.Handle(ctx, webhook.Event{Ref: ref, Delivery: "d"})
+			})
+			var got *status.Result
+			if len(s.Recent) == 1 {
+				got = s.Recent[0].Result
+				if got.Comments == 0 && got.Text == "" && got.Kind == status.ResultApproved && s.Recent[0].Stage != status.StagePost {
+					t.Errorf("stage = %q", s.Recent[0].Stage)
+				}
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("result = %+v, want %+v", got, c.want)
+			}
+		})
+	}
+}
+
+// やり直すときは準備の段階に戻り、前の観点を消して、回数を増やす。
+func TestRecordsRetry(t *testing.T) {
+	for name, c := range map[string]struct {
+		heads []string
+		first error
+	}{
+		"head が動いた": {[]string{"h1", "h2", "h2"}, nil},
+		"壊れた結果":     {[]string{"h1"}, runner.ErrBadResult},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var seen []status.Job
+			statustest.Run(t, status.Job{}, func(ctx context.Context, b *status.Board) {
+				rn := reviewFunc(func(ctx context.Context) (runner.Result, error) {
+					s, _ := b.Snapshot()
+					seen = append(seen, s.Running[0])
+					status.Update(ctx, func(j *status.Job) { j.Stage, j.Viewpoint = status.StageAI, 4 })
+					if len(seen) == 1 && c.first != nil {
+						return runner.Result{}, c.first
+					}
+					return runner.Result{Verdict: "approve", Summary: "ok"}, nil
+				})
+				New(&fakeForge{heads: c.heads}, rn, quiet(), prep.Options{}).Handle(ctx, webhook.Event{Ref: ref})
+			})
+			if len(seen) != 2 || seen[0].Retry != 0 || seen[1].Retry != 1 || seen[1].Stage != status.StagePrepare || seen[1].Viewpoint != 0 {
+				t.Errorf("seen = %+v", seen)
+			}
+		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/forge"
 	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/runner"
+	"forgejo.kaji.fyi/kaji-dev/agentsbot/internal/status"
 )
 
 // Change はエージェントの修正を commit した結果。ワークスペースはもう消えている。
@@ -64,7 +65,7 @@ func (f *FallbackAgent) Fix(ctx context.Context, pr forge.PullRequest, input str
 func claudeCommand(bin, model, prompt string) string {
 	return runner.ShellQuote(bin) + " -p --model " + runner.ShellQuote(model) +
 		" --restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Edit,Write" +
-		" --permission-mode acceptEdits --permission-prompts none --no-session-persistence " +
+		" --permission-mode acceptEdits --permission-prompts none --no-session-persistence --output-format stream-json --verbose " +
 		runner.ShellQuote(prompt) + " < /dev/null"
 }
 
@@ -73,10 +74,12 @@ func claudeCommand(bin, model, prompt string) string {
 func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string, check []string) (Change, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Orca.Timeout)
 	defer cancel()
-	prefix := "fix"
+	prefix, name := "fix", "claude"
 	if a.Claude == "" {
-		prefix = "fix-agy"
+		prefix, name = "fix-agy", "agy"
 	}
+	// フォールバックで 2 人目が始まるときもここを通るので、前の記録を消す
+	status.Update(ctx, func(j *status.Job) { j.Stage, j.Agent, j.Retry, j.MaxRetries = status.StagePrepare, name, 0, 0 })
 	ws, err := a.Orca.CreateWorkspace(ctx, pr, prefix)
 	if err != nil {
 		return Change{}, err
@@ -136,6 +139,7 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string,
 	if err := launch(Prompt); err != nil {
 		return Change{}, err
 	}
+	status.Update(ctx, func(j *status.Job) { j.Stage = status.StageAI })
 	if err := wait(); err != nil {
 		return Change{}, err
 	}
@@ -154,6 +158,7 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string,
 		if !changed {
 			break
 		}
+		status.Update(ctx, func(j *status.Job) { j.Stage = status.StageCheck })
 		out, ok, err := runCheck(ctx, ws.Path, check)
 		if err != nil {
 			return Change{}, err
@@ -176,6 +181,7 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string,
 			return Change{}, err
 		}
 		a.Orca.Log.Info("check failed, asking agent to fix", "pr", pr.Ref, "retry", retry+1)
+		status.Update(ctx, func(j *status.Job) { j.Stage, j.Retry, j.MaxRetries = status.StageAI, retry+1, maxCheckRetries })
 		// エージェントは結果を書いたあともしばらく動いている。終わる（終了コードが書かれる）のを待ってから消す。
 		// 先に消すと、前の終了コードが後から書かれ、やり直しの Wait が結果を待たずに諦める
 		if err := waitFile(ctx, exit, a.Orca.Poll); err != nil {
@@ -184,6 +190,8 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string,
 		if err := os.Remove(exit); err != nil {
 			return Change{}, err
 		}
+		// 残っていると、次の起動が出力を作り直すまでの間、前の使用トークンを数え直してしまう
+		_ = os.Remove(filepath.Join(ws.Path, Dir, runner.UsageFile))
 		if err := launch(RetryPrompt); err != nil {
 			return Change{}, err
 		}
