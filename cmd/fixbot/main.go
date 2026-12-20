@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -34,6 +35,7 @@ type config struct {
 	Model         string
 	FallbackModel string // claude が使えないときにフォールバックする agy のモデル。空なら無効
 	Timeout       time.Duration
+	Workers       int
 }
 
 func loadConfig() (config, error) {
@@ -58,6 +60,9 @@ func loadConfig() (config, error) {
 	var err error
 	if c.Timeout, err = time.ParseDuration(getenv("FIXBOT_TIMEOUT", "30m")); err != nil || c.Timeout <= 0 {
 		return c, fmt.Errorf("FIXBOT_TIMEOUT: 正の時間（例: 30m）を指定してください")
+	}
+	if c.Workers, err = strconv.Atoi(getenv("FIXBOT_WORKERS", "1")); err != nil || c.Workers <= 0 {
+		return c, errors.New("FIXBOT_WORKERS: 正の整数を指定してください")
 	}
 	if c.ForgejoToken == "" {
 		return c, errors.New("FIXBOT_FORGEJO_TOKEN is required")
@@ -117,11 +122,12 @@ func run() error {
 		Log:      log,
 	}
 	q := queue.New()
+	q.Workers = cfg.Workers
 	// 修正中に別の人が担当者に足されても同じ通知が来るので、実行中の修正は止めない
 	q.NoCancel = true
 	// 停止したとき待機中だった PR も、担当を外して中断をコメントする（もう一度追加しても通知が来ないため）
 	q.RunPendingOnStop = true
-	board := status.New("fixbot", 1)
+	board := status.New("fixbot", cfg.Workers)
 	queueDone := make(chan struct{})
 	go func() {
 		q.Run(ctx)
@@ -155,7 +161,7 @@ func run() error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "fallback_model", cfg.FallbackModel, "timeout", cfg.Timeout)
+		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "fallback_model", cfg.FallbackModel, "timeout", cfg.Timeout, "workers", cfg.Workers)
 		errc <- srv.ListenAndServe()
 	}()
 
