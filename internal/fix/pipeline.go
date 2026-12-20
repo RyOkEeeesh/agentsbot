@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -133,6 +134,10 @@ func setResult(ctx context.Context, r status.Result) {
 	status.Update(ctx, func(j *status.Job) { j.Result = &r })
 }
 
+// headings は本文の先頭の見出し。「### 総評」だけでは中身が分からないので、画面には出さない。
+// 4 スペース以上下げた行はコードなので、見出しにしない。
+var headings = regexp.MustCompile(`^([ \t]*\r?\n)*( {0,3}#{1,6}([ \t]+.*)?(\r?\n|$)([ \t]*\r?\n)*)+`)
+
 // findings は画面に出す「直している指摘」。行コメントは path:line ごとに最初の 1 件（後は返信）だけにする。
 func findings(pending []forge.PastReview) []status.Finding {
 	type key struct {
@@ -142,7 +147,7 @@ func findings(pending []forge.PastReview) []status.Finding {
 	seen := map[key]bool{}
 	var out []status.Finding
 	for _, r := range pending {
-		if text := status.Clip(r.Body, 200); text != "" {
+		if text := status.Clip(headings.ReplaceAllString(r.Body, ""), 200); text != "" {
 			out = append(out, status.Finding{Author: r.Author, Text: text})
 		}
 		for _, c := range r.Comments {

@@ -661,7 +661,7 @@ func TestRecordsFixProgress(t *testing.T) {
 
 func TestFindings(t *testing.T) {
 	got := findings([]forge.PastReview{
-		{Author: "reviewer", Body: "全体の話\n続き", Comments: []forge.PastComment{
+		{Author: "reviewer", Body: "### 総評\n\n全体の話\n続き", Comments: []forge.PastComment{
 			{Author: "reviewer", Path: "a.go", Line: 3, Body: "🔴 Critical: 落ちる\n\n直し方"},
 			{Author: "agent", Path: "a.go", Line: 3, Body: "あとで直します"},
 		}},
@@ -677,5 +677,31 @@ func TestFindings(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("findings = %+v", got)
+	}
+}
+
+func TestFindingsHeadings(t *testing.T) {
+	for _, tt := range []struct {
+		body string
+		want string // 空なら findings に出さない
+	}{
+		{body: "全体の話", want: "全体の話"},
+		{body: "### 総評"},
+		{body: "### 総評\n\n#### 詳細\n"},
+		{body: "###\t総評\n###\n本文", want: "本文"},
+		{body: "\r\n   ### 総評\r\n\r\n本文", want: "本文"},
+		{body: "### 総評\n\n#### 概要\n\n本文", want: "本文"},
+		{body: "#48 の修正", want: "#48 の修正"},
+		{body: "### 例\n\n    # コメント\n    return nil", want: "# コメント"},
+		{body: "    # コメント\n    return nil", want: "# コメント"},
+	} {
+		var want []status.Finding
+		if tt.want != "" {
+			want = []status.Finding{{Author: "reviewer", Text: tt.want}}
+		}
+		got := findings([]forge.PastReview{{Author: "reviewer", Body: tt.body}})
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("findings(%q) = %+v, want %+v", tt.body, got, want)
+		}
 	}
 }
