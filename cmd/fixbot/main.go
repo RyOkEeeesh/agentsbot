@@ -49,7 +49,7 @@ func loadConfig() (config, error) {
 		OrcaBin:       getenv("FIXBOT_ORCA_BIN", "orca"),
 		ClaudeBin:     getenv("FIXBOT_CLAUDE_BIN", "claude"),
 		Model:         getenv("FIXBOT_MODEL", "sonnet"),
-		FallbackModel: "gemini-4-hydrogen",
+		FallbackModel: "gemini-helium-high",
 	}
 	if v, ok := os.LookupEnv("FIXBOT_FALLBACK_MODEL"); ok {
 		c.FallbackModel = v

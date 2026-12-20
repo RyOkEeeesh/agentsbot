@@ -16,8 +16,8 @@ func TestLoadConfigFallbackModel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.FallbackModel != "gemini-4-hydrogen" {
-			t.Errorf("FallbackModel = %q, want gemini-4-hydrogen", cfg.FallbackModel)
+		if cfg.FallbackModel != "gemini-helium-high" {
+			t.Errorf("FallbackModel = %q, want gemini-helium-high", cfg.FallbackModel)
 		}
 	})
 
