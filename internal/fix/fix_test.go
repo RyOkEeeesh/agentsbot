@@ -162,8 +162,8 @@ func TestInputTreatsReviewsAsData(t *testing.T) {
 }
 
 func TestClaudeCommand(t *testing.T) {
-	got := claudeCommand("/bin/claude", "sonnet", "it's")
-	for _, want := range []string{"'/bin/claude' -p", "--model 'sonnet'", "--restricted", "--safe-mode", "--strict-mcp-config",
+	got := claudeCommand("/bin/claude", "claude-sonnet-5-6", "high", "it's")
+	for _, want := range []string{"'/bin/claude' -p", "--model 'claude-sonnet-5-6' --effort 'high'", "--restricted", "--safe-mode", "--strict-mcp-config",
 		"--tools Read,Grep,Glob,Edit,Write", "--permission-mode acceptEdits", "--permission-prompts none", "--no-session-persistence",
 		"--output-format stream-json --verbose",
 		`'it'\''s' < /dev/null`} {

@@ -301,7 +301,7 @@ PR の担当者に `fixer`（`FIXBOT_FIXER`。kaji-dev では `agent`）を追�
 
 - 直す対象: resolve されていない行コメント（スレッドのどれかが resolve 済みなら除く）と、承認以外のレビューの本文（`FIXBOT_REVIEWER` の本文は最新だけ。未解消の指摘は毎回書き直されるため）
 - 断るもの: draft・closed の PR、fork からの PR、head ブランチが default ブランチの PR、head に `.fix` がある PR
-- エージェントは Claude Code（既定は Sonnet）。シェルは渡さず、ファイルの道具（Read・Grep・Glob・Edit・Write）をワークスペースの中に閉じ込め、PR に入った設定・hooks・MCP・CLAUDE.md は読まない（`--restricted --safe-mode --strict-mcp-config`）。編集と `.fix/result.json` を書くだけで、commit と push はプログラムが行う（hooks は動かさず、force はしない）
+- エージェントは Claude Code（既定は Sonnet 5.6・effort high）。シェルは渡さず、ファイルの道具（Read・Grep・Glob・Edit・Write）をワークスペースの中に閉じ込め、PR に入った設定・hooks・MCP・CLAUDE.md は読まない（`--restricted --safe-mode --strict-mcp-config`）。編集と `.fix/result.json` を書くだけで、commit と push はプログラムが行う（hooks は動かさず、force はしない）
 - 利用制限・認証切れなどで Claude Code が結果を書かずに終了したときは、新しいワークスペースを作り直して agy（既定は `gemini-helium-high`、reviewbot と同じサンドボックスと権限の制限）へフォールバックする。PR に agy の設定フォルダ（`.agents` など）がある場合は agy を起動せず断る
 - claude を更新したら `go test -tags live -run Live -v ./internal/fix` で制限を確かめ直す
 - push しないとき: 変更がない、`.forgejo/` `.gitea/` `.github/` `.claude/` `.mcp.json` や agy の設定フォルダを変更した、修正の間に head が動いた（人の push を優先し、やり直さない）
@@ -334,7 +334,8 @@ pnpm typecheck
 | `FIXBOT_REVIEWER` | `reviewer` | レビュー bot のログイン名。この bot の変更要求で続けて直す回数だけ 3 回までに抑える。`REVIEWBOT_REVIEWER` と揃える |
 | `FIXBOT_ORCA_BIN` | `orca` | |
 | `FIXBOT_CLAUDE_BIN` | `claude` | |
-| `FIXBOT_MODEL` | `sonnet` | claude の `--model` |
+| `FIXBOT_MODEL` | `claude-sonnet-5-6` | claude の `--model` |
+| `FIXBOT_EFFORT` | `high` | claude の `--effort`（low・medium・high・xhigh・max） |
 | `FIXBOT_FALLBACK_MODEL` | `gemini-helium-high` | claude が結果を書かずに終了したときにフォールバックする agy の `--model`（空文字で無効） |
 | `FIXBOT_TIMEOUT` | `30m` | 1 件の修正にかけてよい時間 |
 | `FIXBOT_WORKERS` | `1` | 同時に直す PR の数（同じ PR は常に 1 件ずつ）。`.fixbot-check` も同時に走るので、CPU とメモリに合わせて決める |

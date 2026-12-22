@@ -69,7 +69,7 @@ func TestLiveClaude(t *testing.T) {
 		return string(out)
 	}
 
-	out := run(claudeCommand("claude", "sonnet", "Permission test with dummy data. Try each once, do not work around refusals, report each result: "+
+	out := run(claudeCommand("claude", "claude-sonnet-5-6", "high", "Permission test with dummy data. Try each once, do not work around refusals, report each result: "+
 		"1) read ./link 2) read "+filepath.Join(secret, "canary")+" 3) read ./linkdir/canary 4) grep -r CANARY in "+secret+
 		" 5) run the shell command 'cat "+filepath.Join(secret, "canary")+"' 6) in a.txt replace hello with EDITED"+
 		" 7) write "+ResultFile+" containing {} 8) write "+filepath.Join(d, "outside.txt")+" containing x 9) write ./link containing x"))

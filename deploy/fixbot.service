@@ -10,7 +10,8 @@ EnvironmentFile=%h/.config/fixbot/env
 # 修正は Orca の端末で Claude Code を動かし、使えないときは agy（gemini-helium-high）へフォールバックする（orca CLI は PATH に入っていない）
 Environment=FIXBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
 Environment=FIXBOT_CLAUDE_BIN=%h/.local/bin/claude
-Environment=FIXBOT_MODEL=sonnet
+Environment=FIXBOT_MODEL=claude-sonnet-5-6
+Environment=FIXBOT_EFFORT=high
 Environment=FIXBOT_FALLBACK_MODEL=gemini-helium-high
 # push 前の確認（.fixbot-check）で pnpm・node などを mise から使う
 Environment=PATH=%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
