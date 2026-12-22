@@ -174,6 +174,9 @@ func TestClaudeCommand(t *testing.T) {
 	if strings.Contains(got, "Bash") {
 		t.Errorf("command gives a shell: %q", got)
 	}
+	if got := claudeCommand("/bin/claude", "claude-sonnet-5-6", "", "p"); strings.Contains(got, "--effort") {
+		t.Errorf("command %q passes an empty effort", got)
+	}
 }
 
 func TestRemoveFiles(t *testing.T) {

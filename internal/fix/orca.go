@@ -64,7 +64,11 @@ func (f *FallbackAgent) Fix(ctx context.Context, pr forge.PullRequest, input str
 // 閉じ込め（--restricted）、PR に入った設定・hooks・MCP・CLAUDE.md を読まない（--restricted・--safe-mode・--strict-mcp-config）。
 // 確認が要る操作は待たずに拒否する。2026-12-09 に実機で確かめた。claude を更新したら claude_live_test.go を流す。
 func claudeCommand(bin, model, effort, prompt string) string {
-	return runner.ShellQuote(bin) + " -p --model " + runner.ShellQuote(model) + " --effort " + runner.ShellQuote(effort) +
+	c := runner.ShellQuote(bin) + " -p --model " + runner.ShellQuote(model)
+	if effort != "" {
+		c += " --effort " + runner.ShellQuote(effort)
+	}
+	return c +
 		" --restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Edit,Write" +
 		" --permission-mode acceptEdits --permission-prompts none --no-session-persistence --output-format stream-json --verbose " +
 		runner.ShellQuote(prompt) + " < /dev/null"

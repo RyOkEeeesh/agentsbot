@@ -163,7 +163,7 @@ func run() error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "fallback_model", cfg.FallbackModel, "timeout", cfg.Timeout, "workers", cfg.Workers)
+		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "effort", cfg.Effort, "fallback_model", cfg.FallbackModel, "timeout", cfg.Timeout, "workers", cfg.Workers)
 		errc <- srv.ListenAndServe()
 	}()
 
