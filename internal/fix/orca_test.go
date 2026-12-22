@@ -63,7 +63,7 @@ func (e orcaEnv) agent(claude string) *OrcaAgent {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	o := runner.NewOrca("orca", "", 30*time.Second, log)
 	o.Poll = 10 * time.Millisecond
-	return &OrcaAgent{Orca: o, Claude: claude, Model: "sonnet", Author: "fixer", Email: "fixer@x"}
+	return &OrcaAgent{Orca: o, Claude: claude, Model: "claude-sonnet-5-6", Effort: "high", Author: "fixer", Email: "fixer@x"}
 }
 
 func (e orcaEnv) sh(s, name string) string {

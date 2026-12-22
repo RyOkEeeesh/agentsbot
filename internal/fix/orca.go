@@ -28,7 +28,8 @@ type Change struct {
 type OrcaAgent struct {
 	Orca          *runner.Orca // Timeout は 1 件の修正にかけてよい時間
 	Claude        string       // claude コマンド。空なら agy を使う
-	Model         string       // claude の --model（例: sonnet）。agy のときは Orca.Model を使う
+	Model         string       // claude の --model（例: claude-sonnet-5-6）。agy のときは Orca.Model を使う
+	Effort        string       // claude の --effort（例: high）
 	Author, Email string       // commit の author
 }
 
@@ -62,8 +63,12 @@ func (f *FallbackAgent) Fix(ctx context.Context, pr forge.PullRequest, input str
 // claudeCommand は修正役の claude を起動する行を作る。シェルを渡さず、ファイルの道具を作業ディレクトリ（ワークスペース）に
 // 閉じ込め（--restricted）、PR に入った設定・hooks・MCP・CLAUDE.md を読まない（--restricted・--safe-mode・--strict-mcp-config）。
 // 確認が要る操作は待たずに拒否する。2026-12-09 に実機で確かめた。claude を更新したら claude_live_test.go を流す。
-func claudeCommand(bin, model, prompt string) string {
-	return runner.ShellQuote(bin) + " -p --model " + runner.ShellQuote(model) +
+func claudeCommand(bin, model, effort, prompt string) string {
+	c := runner.ShellQuote(bin) + " -p --model " + runner.ShellQuote(model)
+	if effort != "" {
+		c += " --effort " + runner.ShellQuote(effort)
+	}
+	return c +
 		" --restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Edit,Write" +
 		" --permission-mode acceptEdits --permission-prompts none --no-session-persistence --output-format stream-json --verbose " +
 		runner.ShellQuote(prompt) + " < /dev/null"
@@ -121,7 +126,7 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string,
 	}()
 	launch := func(prompt string) error {
 		if a.Claude != "" {
-			return a.Orca.LaunchCommand(ctx, ws.Path, "fix", runner.WithExitFile(claudeCommand(a.Claude, a.Model, prompt), exit))
+			return a.Orca.LaunchCommand(ctx, ws.Path, "fix", runner.WithExitFile(claudeCommand(a.Claude, a.Model, a.Effort, prompt), exit))
 		}
 		done, err := a.Orca.Launch(ctx, ws.Path, "fix", prompt, exit)
 		if err == nil {

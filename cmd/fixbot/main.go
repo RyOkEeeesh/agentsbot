@@ -33,6 +33,7 @@ type config struct {
 	OrcaBin       string
 	ClaudeBin     string
 	Model         string
+	Effort        string
 	FallbackModel string // claude が使えないときにフォールバックする agy のモデル。空なら無効
 	Timeout       time.Duration
 	Workers       int
@@ -48,7 +49,8 @@ func loadConfig() (config, error) {
 		Reviewer:      getenv("FIXBOT_REVIEWER", "reviewer"),
 		OrcaBin:       getenv("FIXBOT_ORCA_BIN", "orca"),
 		ClaudeBin:     getenv("FIXBOT_CLAUDE_BIN", "claude"),
-		Model:         getenv("FIXBOT_MODEL", "sonnet"),
+		Model:         getenv("FIXBOT_MODEL", "claude-sonnet-5-6"),
+		Effort:        getenv("FIXBOT_EFFORT", "high"),
 		FallbackModel: "gemini-helium-high",
 	}
 	if v, ok := os.LookupEnv("FIXBOT_FALLBACK_MODEL"); ok {
@@ -100,7 +102,7 @@ func run() error {
 	fc := forge.NewForgejo(cfg.ForgejoURL, cfg.ForgejoToken, &http.Client{Timeout: 60 * time.Second})
 	var agent fix.Agent = &fix.OrcaAgent{
 		Orca:   runner.NewOrca(cfg.OrcaBin, "", cfg.Timeout, log), // モデルは claude 側で指定する
-		Claude: cfg.ClaudeBin, Model: cfg.Model,
+		Claude: cfg.ClaudeBin, Model: cfg.Model, Effort: cfg.Effort,
 		Author: cfg.Fixer, Email: cfg.Fixer + "@noreply.forgejo.kaji.fyi",
 	}
 	if cfg.FallbackModel != "" {
@@ -161,7 +163,7 @@ func run() error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "fallback_model", cfg.FallbackModel, "timeout", cfg.Timeout, "workers", cfg.Workers)
+		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "fixer", cfg.Fixer, "reviewer", cfg.Reviewer, "model", cfg.Model, "effort", cfg.Effort, "fallback_model", cfg.FallbackModel, "timeout", cfg.Timeout, "workers", cfg.Workers)
 		errc <- srv.ListenAndServe()
 	}()
 
