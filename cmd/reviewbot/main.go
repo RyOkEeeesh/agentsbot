@@ -38,6 +38,10 @@ type config struct {
 	Model         string
 	ReviewTimeout time.Duration
 	Workers       int
+
+	ClaudeBin      string
+	FallbackModel  string // agy が結果を書かずに終了したときに使う claude のモデル。空なら無効
+	FallbackEffort string
 }
 
 func loadConfig() (config, error) {
@@ -50,6 +54,13 @@ func loadConfig() (config, error) {
 		Reviewer:      getenv("REVIEWBOT_REVIEWER", "reviewer"),
 		OrcaBin:       getenv("REVIEWBOT_ORCA_BIN", "orca"),
 		Model:         os.Getenv("REVIEWBOT_MODEL"),
+
+		ClaudeBin:      getenv("REVIEWBOT_CLAUDE_BIN", "claude"),
+		FallbackModel:  "claude-sonnet-5-6",
+		FallbackEffort: getenv("REVIEWBOT_FALLBACK_EFFORT", "medium"),
+	}
+	if v, ok := os.LookupEnv("REVIEWBOT_FALLBACK_MODEL"); ok {
+		c.FallbackModel = v
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(getenv("REVIEWBOT_LOG_LEVEL", "info"))); err != nil {
 		return c, fmt.Errorf("REVIEWBOT_LOG_LEVEL: %w", err)
@@ -139,7 +150,13 @@ func run() error {
 	if cfg.ForgejoPass == "" {
 		log.Warn("REVIEWBOT_FORGEJO_PASSWORD is not set; fixed comments will not be resolved")
 	}
-	pl := pipeline.New(fc, runner.NewOrca(cfg.OrcaBin, cfg.Model, cfg.ReviewTimeout, log), log, cfg.Prep)
+	var rn runner.Runner = runner.NewOrca(cfg.OrcaBin, cfg.Model, cfg.ReviewTimeout, log)
+	if cfg.FallbackModel != "" {
+		claude := runner.NewOrca(cfg.OrcaBin, cfg.FallbackModel, cfg.ReviewTimeout, log)
+		claude.Claude, claude.Effort = cfg.ClaudeBin, cfg.FallbackEffort
+		rn = &runner.Fallback{Primary: rn, Secondary: claude, Log: log}
+	}
+	pl := pipeline.New(fc, rn, log, cfg.Prep)
 	pl.Reviewer = cfg.Reviewer
 	q := queue.New()
 	q.Workers = cfg.Workers
@@ -179,7 +196,7 @@ func run() error {
 	go func() {
 		log.Info("listening", "addr", cfg.Listen, "forgejo", cfg.ForgejoURL, "reviewer", cfg.Reviewer,
 			"exclude", excludeForLog(cfg.Prep.Exclude), "max_diff_bytes", cfg.Prep.MaxBytes, "max_files", cfg.Prep.MaxFiles,
-			"model", cfg.Model, "review_timeout", cfg.ReviewTimeout)
+			"model", cfg.Model, "fallback_model", cfg.FallbackModel, "fallback_effort", cfg.FallbackEffort, "review_timeout", cfg.ReviewTimeout)
 		errc <- srv.ListenAndServe()
 	}()
 

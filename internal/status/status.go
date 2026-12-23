@@ -91,7 +91,7 @@ type Job struct {
 	Retry      int       `json:"retry,omitempty"` // やり直しの回数。0 は最初の 1 回
 	MaxRetries int       `json:"maxRetries,omitempty"`
 	Viewpoint  int       `json:"viewpoint,omitempty"` // レビューの観点（1〜4）。AI の自己申告で、0 は不明
-	Agent      string    `json:"agent,omitempty"`     // 修正役の AI（"claude" / "agy"）
+	Agent      string    `json:"agent,omitempty"`     // 今動いている AI（"claude" / "agy"）
 	HasCheck   bool      `json:"hasCheck,omitempty"`  // push 前の確認コマンドがある
 	Findings   []Finding `json:"findings,omitempty"`
 	Usage      *Usage    `json:"usage,omitempty"` // 実行中は途中までの数。nil は不明

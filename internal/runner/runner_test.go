@@ -135,6 +135,7 @@ type fakeOrca struct {
 	wt       string
 	onLaunch func(wt string)
 	launch   []string // terminal create の引数
+	create   []string // worktree create の引数
 	gitLog   func() ([]byte, error)
 }
 
@@ -147,6 +148,9 @@ func (f *fakeOrca) run(_ context.Context, _ string, name string, args ...string)
 	case "repo show":
 		return []byte(`{"ok":true,"result":{"repo":{"path":"/repos/kakebo"}}}`), nil
 	case "worktree create":
+		f.mu.Lock()
+		f.create = args
+		f.mu.Unlock()
 		return []byte(fmt.Sprintf(`{"ok":true,"result":{"worktree":{"path":%q,"branch":"refs/heads/agent/review-kakebo-7"}}}`, f.wt)), nil
 	case "log --max-count=50":
 		if f.gitLog != nil {

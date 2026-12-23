@@ -85,7 +85,7 @@ func ParseResult(data []byte) (Result, error) {
 const (
 	InputFile  = ".review/input.md"
 	ResultFile = ".review/result.json"
-	ExitFile   = ".review/exit" // agy の終了コード。起動したシェルが書く
+	ExitFile   = ".review/exit" // エージェント（agy か claude）の終了コード。起動したシェルが書く
 	// ProgressFile はエージェントが今見ている観点の番号。画面に出すだけで、なくてもよい。
 	ProgressFile = ".review/progress"
 )

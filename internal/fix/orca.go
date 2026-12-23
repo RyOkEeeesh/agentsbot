@@ -60,18 +60,9 @@ func (f *FallbackAgent) Fix(ctx context.Context, pr forge.PullRequest, input str
 	return ch, nil
 }
 
-// claudeCommand は修正役の claude を起動する行を作る。シェルを渡さず、ファイルの道具を作業ディレクトリ（ワークスペース）に
-// 閉じ込め（--restricted）、PR に入った設定・hooks・MCP・CLAUDE.md を読まない（--restricted・--safe-mode・--strict-mcp-config）。
-// 確認が要る操作は待たずに拒否する。2026-12-09 に実機で確かめた。claude を更新したら claude_live_test.go を流す。
+// claudeCommand は修正役の claude を起動する行を作る。シェルは渡さない（制限の中身は runner.ClaudeCommand）。
 func claudeCommand(bin, model, effort, prompt string) string {
-	c := runner.ShellQuote(bin) + " -p --model " + runner.ShellQuote(model)
-	if effort != "" {
-		c += " --effort " + runner.ShellQuote(effort)
-	}
-	return c +
-		" --restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Edit,Write" +
-		" --permission-mode acceptEdits --permission-prompts none --no-session-persistence --output-format stream-json --verbose " +
-		runner.ShellQuote(prompt) + " < /dev/null"
+	return runner.ClaudeCommand(bin, model, effort, "Read,Grep,Glob,Edit,Write", prompt)
 }
 
 // Fix は PR の head でワークスペースを作り、エージェントに直させて commit する。push はしない。

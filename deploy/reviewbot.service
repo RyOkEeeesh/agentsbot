@@ -7,9 +7,12 @@ Documentation=https://forgejo.kaji.fyi/kaji-dev/agentsbot
 [Service]
 ExecStart=%h/.local/bin/reviewbot
 EnvironmentFile=%h/.config/reviewbot/env
-# レビューは Orca の端末で agy を動かす（orca CLI は PATH に入っていない）
+# レビューは Orca の端末で agy を動かし、使えないときは Claude Code へフォールバックする（orca CLI は PATH に入っていない）
 Environment=REVIEWBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
-Environment=REVIEWBOT_MODEL=gemini-helium-high
+Environment=REVIEWBOT_MODEL=gemini-helium-medium
+Environment=REVIEWBOT_CLAUDE_BIN=%h/.local/bin/claude
+Environment=REVIEWBOT_FALLBACK_MODEL=claude-sonnet-5-6
+Environment=REVIEWBOT_FALLBACK_EFFORT=medium
 Restart=on-failure
 RestartSec=5
 # journal を読めない環境でも見られるよう、ログはファイルに出す（ディレクトリは先に作っておく）

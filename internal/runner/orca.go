@@ -23,14 +23,16 @@ import (
 // Orca は Orca のエージェントにレビューさせる。
 //
 // PR ごとに Orca の新しいワークスペースを PR の head で作り（Orca の画面ではそのリポジトリのプロジェクトに出る）、
-// その端末で権限を絞った agy を起動して結果ファイルを待つ。終わったら（失敗・キャンセルでも）ワークスペースを消す。
+// その端末で権限を絞った agy（Claude があれば claude）を起動して結果ファイルを待つ。終わったら（失敗・キャンセルでも）ワークスペースを消す。
 // orca agent launch は権限の指定を渡せないので、terminal create でコマンドを実行する。
 type Orca struct {
-	Bin     string        // orca コマンド
-	Home    string        // 拒否する場所を決めるホームディレクトリ
-	Model   string        // 空ならエージェントの既定のモデル
-	Timeout time.Duration // 1 件のレビューにかけてよい時間
-	Poll    time.Duration // 結果ファイルを見に行く間隔
+	Bin   string // orca コマンド
+	Home  string // 拒否する場所を決めるホームディレクトリ
+	Model string // 空ならエージェントの既定のモデル
+	// Claude が空でなければ、Review は agy の代わりにこの claude コマンドを使う（Model と Effort を渡す）。
+	Claude, Effort string
+	Timeout        time.Duration // エージェント 1 回の起動にかけてよい時間（フォールバックすると agy と claude で別々に数える）
+	Poll           time.Duration // 結果ファイルを見に行く間隔
 	// ExitGrace は、結果が書かれたあと、使用トークンの合計が出るまで待つ時間の上限。
 	ExitGrace time.Duration
 	Log       *slog.Logger
@@ -68,7 +70,11 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	if !filepath.IsAbs(o.Home) {
 		return Result{}, fmt.Errorf("home directory is unknown: %q", o.Home)
 	}
-	ws, err := o.CreateWorkspace(ctx, pr, "review")
+	prefix, name := "review", "agy"
+	if o.Claude != "" {
+		prefix, name = "review-claude", "claude"
+	}
+	ws, err := o.CreateWorkspace(ctx, pr, prefix)
 	if err != nil {
 		return Result{}, err
 	}
@@ -85,14 +91,23 @@ func (o *Orca) Review(ctx context.Context, req Request) (Result, error) {
 	if err := os.WriteFile(filepath.Join(wt, InputFile), []byte(Input(req)), 0o644); err != nil {
 		return Result{}, err
 	}
-	done, err := o.Launch(ctx, wt, "review", Prompt, filepath.Join(wt, ExitFile))
-	if err != nil {
-		return Result{}, err
+	exit := filepath.Join(wt, ExitFile)
+	if o.Claude == "" {
+		done, err := o.Launch(ctx, wt, "review", Prompt, exit)
+		if err != nil {
+			return Result{}, err
+		}
+		defer done()
+	} else {
+		// 読むことと結果を書くことだけさせる
+		c := ClaudeCommand(o.Claude, o.Model, o.Effort, "Read,Grep,Glob,Write", claudePrompt)
+		if err := o.LaunchCommand(ctx, wt, "review", WithExitFile(c, exit)); err != nil {
+			return Result{}, err
+		}
 	}
-	defer done()
-	status.Update(ctx, func(j *status.Job) { j.Stage = status.StageAI })
+	status.Update(ctx, func(j *status.Job) { j.Stage, j.Agent, j.Viewpoint = status.StageAI, name, 0 })
 	var r Result
-	err = o.Wait(ctx, filepath.Join(wt, ResultFile), filepath.Join(wt, ExitFile), func(data []byte) (err error) {
+	err = o.Wait(ctx, filepath.Join(wt, ResultFile), exit, func(data []byte) (err error) {
 		if r, err = ParseResult(data); err != nil {
 			return fmt.Errorf("%w: %w", ErrBadResult, err)
 		}

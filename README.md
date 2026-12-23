@@ -7,7 +7,7 @@ Forgejo の PR を扱う bot をまとめたリポジトリ。レビュー bot�
 Forgejo で `reviewer` がレビュアーに指定された PR を自動でレビューする bot。
 diff の取得とレビューの投稿はプログラムが行い、エージェントにはレビューの判断だけをさせる。
 
-現在は **手順 1〜5**: webhook を受けて署名を検証し、diff を取得・前処理して、Orca の端末で動かす agy（antigravity）にレビューさせ、結果を投稿する。
+現在は **手順 1〜5**: webhook を受けて署名を検証し、diff を取得・前処理して、Orca の端末で動かす agy（antigravity。使えないときは Claude Code）にレビューさせ、結果を投稿する。
 再レビューでは過去のレビューと返信を渡し、前の指摘が直ったかを確かめる（下の「再レビュー」）。
 
 ## 構成
@@ -47,8 +47,11 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 | `REVIEWBOT_REVIEWER`       | `reviewer`                 | 反応するレビュアーのログイン名                          |
 | `REVIEWBOT_LOG_LEVEL`      | `info`                     | `debug` にすると無視した webhook も記録する             |
 | `REVIEWBOT_ORCA_BIN`       | `orca`                     | orca コマンド（systemd のユニットでは絶対パスを指定）   |
-| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-helium-high` |
-| `REVIEWBOT_REVIEW_TIMEOUT` | `20m`                      | 1 件のレビューにかけてよい時間                          |
+| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-helium-medium` |
+| `REVIEWBOT_CLAUDE_BIN`     | `claude`                   | フォールバックに使う Claude Code（systemd のユニットでは絶対パスを指定） |
+| `REVIEWBOT_FALLBACK_MODEL` | `claude-sonnet-5-6`        | agy が結果を書かずに終了したときに使う Claude Code の `--model`（空文字で無効） |
+| `REVIEWBOT_FALLBACK_EFFORT` | `medium`                  | フォールバックの `--effort`                             |
+| `REVIEWBOT_REVIEW_TIMEOUT` | `20m`                      | エージェント 1 回の起動にかけてよい時間（フォールバックすると agy と claude で別々に数える） |
 | `REVIEWBOT_WORKERS`        | `1`                        | 同時にレビューする PR の数（同じ PR は常に 1 件ずつ）。CPU に合わせて決める |
 | `REVIEWBOT_AUTO_AUTHORS`   | （空）                     | 依頼なしで、PR を開いた時点でレビューする作者のログイン名（カンマ区切り）。webhook に「Pull Request」イベントが要る |
 | `REVIEWBOT_EXCLUDE`        | （下の既定のパターン）     | 組み込みの除外パターン（カンマ区切り）。指定すると既定を置き換える。空文字なら既定では何も外さない |
@@ -57,7 +60,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 
 ### エージェント（Orca）
 
-レビューの判断は、Orca の端末で動かす agy にさせる。1 件ごとに次のように動く。
+レビューの判断は、Orca の端末で動かす agy にさせる（結果を書かずに終わったときは Claude Code。下の箇条書き）。1 件ごとに次のように動く。
 
 1. Orca に登録したリポジトリ（Forgejo と**同じ名前**で登録しておく）で `git fetch origin refs/pull/<番号>/head`
 2. `orca worktree create` で PR の head からワークスペースを作る。setup（`pnpm install` など）は走らせない。PR を `--reference` で紐付ける
@@ -65,10 +68,11 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 4. エージェントが `.review/result.json` に書いた JSON（`verdict` / `summary` / `comments` / `unresolved` / `resolved`）を読む
 5. 終わったら（失敗・キャンセル・タイムアウトでも）`orca worktree rm` でワークスペースを消す
 
-- ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>` として出る。端末には agy の出力（1 行 1 つの JSON、`--output-format stream-json`）がそのまま流れる。同じものを `.review/usage.jsonl` にも書き、使用トークンを読む
+- ワークスペースは Orca の画面で、そのリポジトリのプロジェクトの下に `review-<repo>-<番号>-<head>-<時刻>`（claude は `review-claude-…`）として出る。端末には agy か claude の出力（1 行 1 つの JSON、`--output-format stream-json`）がそのまま流れる。同じものを `.review/usage.jsonl` にも書き、使用トークンを読む
 - 観点は Claude Code の pr-review-toolkit に合わせる（バグ・型設計／エラー処理・セキュリティ／テスト／簡素化・ドキュメント）。指摘には 🔴 Critical / 🟡 Warning / 🔵 Suggestion を付ける。プロンプトは `internal/runner/runner.go` の `Input`
 - 🔴 / 🟡 / 🔵 のどれかがあれば `request_changes`（変更を要求）、指摘も未解消もなければ承認として投稿する
-- agy が結果を書かずに終わったら（起動の失敗も含む）、タイムアウトを待たずに失敗にする。終了はシェルが `.review/exit` に書く
+- agy が結果を書かずに終わったら（利用制限・起動の失敗も含む）、タイムアウトを待たずに打ち切る。終了はシェルが `.review/exit` に書く
+- そのときは新しいワークスペース（`review-claude-…`）を作り、Claude Code でレビューし直す。道具は Read・Grep・Glob・Write だけで、シェルはなく、ワークスペースの外は読めない。下の「権限」は agy の分
 - 結果が読めなければ（JSON が壊れているなど）、1 回だけ最初からレビューし直す。2 回目も読めなければ失敗にする（ログに残るだけなので、人が再依頼する）
 - diff に出ていない行への指摘は行コメントにできないので、総評の後ろに書く
 - `orca agent launch` は権限の指定を渡せないので、`terminal create` でコマンドを実行している
@@ -410,8 +414,8 @@ reviewbot（8080）と fixbot（8081）は、今なにをしているかを同�
 | `trigger.kind` | `opened`（PR を作った）・`review_requested`・`changes_requested`・`assigned`。`by` は webhook を起こした人。fixbot も手元のセッションも `agent` なので、どちらかは分からない。`round` は reviewer bot の変更要求で自動に直すときだけ |
 | `stage` | レビュー: `prepare` → `ai` → `post`。修正: `prepare` → `ai` → `check`（`hasCheck` のとき）→ `push` → `reply`。やり直すと前に戻り、`retry` が増える |
 | `viewpoint` | レビュー中の観点 1〜4（`input.md` の「レビューの観点」の番号）。AI の自己申告なので、出ないことも順番が前後することもある |
-| `agent` | 修正役の AI。`claude` か、切り替わったあとの `agy` |
-| `usage` | 使用トークン。実行中は途中の数で、AI が終わると合計になる。`input` はキャッシュに書いた分を含み、キャッシュから読んだ分（`cacheRead`）を含まない。`output` は思考の分を含む。やり直しと agy への切り替えの分も足す。時間切れや壊れた結果で終わった起動は、途中までの数になる |
+| `agent` | レビュー・修正をしている AI（`claude` か `agy`）。reviewbot は `agy`、fixbot は `claude` で始め、切り替わるともう一方になる |
+| `usage` | 使用トークン。実行中は途中の数で、AI が終わると合計になる。`input` はキャッシュに書いた分を含み、キャッシュから読んだ分（`cacheRead`）を含まない。`output` は思考の分を含む。やり直しとフォールバックの分も足す。時間切れや壊れた結果で終わった起動は、途中までの数になる |
 | `result.kind` | `approved`・`changes_requested`（`comments` が件数。直っていない前の指摘も数える）・`pushed`（`commit`）・`not_pushed`・`failed`・`canceled`。`text` は push しなかった理由かエラー |
 
 - `running` は始まった順、`waiting` は走る順、`recent` は新しい順で 50 件まで。メモリだけなので、再起動で消える（ログには残る。使用トークンも `review posted` と `fix finished` の `tokens.*` に出る）
