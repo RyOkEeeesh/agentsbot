@@ -47,7 +47,7 @@ internal/fix/       修正 bot の処理（直す指摘の選び出し・commit�
 | `REVIEWBOT_REVIEWER`       | `reviewer`                 | 反応するレビュアーのログイン名                          |
 | `REVIEWBOT_LOG_LEVEL`      | `info`                     | `debug` にすると無視した webhook も記録する             |
 | `REVIEWBOT_ORCA_BIN`       | `orca`                     | orca コマンド（systemd のユニットでは絶対パスを指定）   |
-| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-helium-medium` |
+| `REVIEWBOT_MODEL`          | （エージェントの既定）     | モデル（`agy models` で一覧）。ユニットでは `gemini-helium-high` |
 | `REVIEWBOT_CLAUDE_BIN`     | `claude`                   | フォールバックに使う Claude Code（systemd のユニットでは絶対パスを指定） |
 | `REVIEWBOT_FALLBACK_MODEL` | `claude-sonnet-5-6`        | agy が結果を書かずに終了したときに使う Claude Code の `--model`（空文字で無効） |
 | `REVIEWBOT_FALLBACK_EFFORT` | `medium`                  | フォールバックの `--effort`                             |

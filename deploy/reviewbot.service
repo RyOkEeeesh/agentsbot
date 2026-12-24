@@ -9,7 +9,7 @@ ExecStart=%h/.local/bin/reviewbot
 EnvironmentFile=%h/.config/reviewbot/env
 # レビューは Orca の端末で agy を動かし、使えないときは Claude Code へフォールバックする（orca CLI は PATH に入っていない）
 Environment=REVIEWBOT_ORCA_BIN=%h/.config/orca/cli/bin/orca
-Environment=REVIEWBOT_MODEL=gemini-helium-medium
+Environment=REVIEWBOT_MODEL=gemini-helium-high
 Environment=REVIEWBOT_CLAUDE_BIN=%h/.local/bin/claude
 Environment=REVIEWBOT_FALLBACK_MODEL=claude-sonnet-5-6
 Environment=REVIEWBOT_FALLBACK_EFFORT=medium
