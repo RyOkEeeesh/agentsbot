@@ -162,6 +162,25 @@ func TestPushDoesNotPutTokenInArgs(t *testing.T) {
 	}
 }
 
+// Rewritten は Stage のあとに変更・削除された追跡中のファイルだけを返す。
+func TestRewritten(t *testing.T) {
+	r := newRepo(t)
+	ctx := context.Background()
+	os.WriteFile(filepath.Join(r.wt, "new.go"), []byte("package a\n"), 0o644)
+	if _, err := r.g.Stage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.g.Rewritten(ctx); err != nil || len(got) != 0 {
+		t.Errorf("no rewrites: %v, %v", got, err)
+	}
+	os.WriteFile(filepath.Join(r.wt, "a.go"), []byte("package a // formatted\n"), 0o644)
+	os.Remove(filepath.Join(r.wt, ".github", "workflows", "x.yml"))
+	os.WriteFile(filepath.Join(r.wt, "out.js"), []byte("x"), 0o644)
+	if got, err := r.g.Rewritten(ctx); err != nil || !reflect.DeepEqual(got, []string{".github/workflows/x.yml", "a.go"}) {
+		t.Errorf("Rewritten = %v, %v", got, err)
+	}
+}
+
 func TestStageRestore(t *testing.T) {
 	r := newRepo(t)
 	ctx := context.Background()

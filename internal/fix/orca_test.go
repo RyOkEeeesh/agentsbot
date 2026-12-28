@@ -2,10 +2,12 @@ package fix
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -141,4 +143,40 @@ func TestFallbackResetsStage(t *testing.T) {
 			t.Errorf("usage = %+v", s.Running[0].Usage)
 		}
 	})
+}
+
+// 確認コマンドが .github などのファイルを書き換えて落ちたら、エージェントには直せないので、やり直させずに断る。
+func TestCheckRewritesProtected(t *testing.T) {
+	e := newOrcaEnv(t, "echo x >> @DIR@/runs\n"+result+"\n"+usage, "exit 1")
+	_, err := e.agent("claude").Fix(context.Background(), e.pr, "input", []string{"echo new >> .github/workflows/x.yml", "git diff --exit-code"})
+	var refusal Refusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Reason, "- `.github/workflows/x.yml`") || !strings.Contains(refusal.Reason, "+new") {
+		t.Errorf("err = %v", err)
+	}
+	if runs, _ := os.ReadFile(filepath.Join(e.dir, "runs")); string(runs) != "x\n" {
+		t.Errorf("agent runs = %q, want one", runs)
+	}
+}
+
+// 確認コマンドが保護対象でないファイルを書き換えて落ちたら、断らずにエージェントにやり直させる。
+func TestCheckRewritesUnprotected(t *testing.T) {
+	e := newOrcaEnv(t, "echo x >> @DIR@/runs\n"+result+"\n"+usage, "exit 1")
+	// 1 回目は a.go を書き換えて落ち、2 回目は通る
+	check := e.sh(`if [ -e @DIR@/NAME ]; then exit 0; fi; touch @DIR@/NAME; echo "// check" >> a.go; exit 1`, "round")
+	ch, err := e.agent("claude").Fix(context.Background(), e.pr, "input", []string{check})
+	if err != nil || ch.Commit == "" {
+		t.Errorf("Fix = %+v, %v", ch, err)
+	}
+	if runs, _ := os.ReadFile(filepath.Join(e.dir, "runs")); string(runs) != "x\nx\n" {
+		t.Errorf("agent runs = %q, want two", runs)
+	}
+}
+
+// 確認コマンドが保護対象を書き換えても、通れば断らず、書き換えは commit に入れない。
+func TestCheckRewritesProtectedButPasses(t *testing.T) {
+	e := newOrcaEnv(t, result+"\n"+usage, "exit 1")
+	ch, err := e.agent("claude").Fix(context.Background(), e.pr, "input", []string{"echo new >> .github/workflows/x.yml"})
+	if err != nil || ch.Commit == "" || !reflect.DeepEqual(ch.Files, []string{"a.go"}) {
+		t.Errorf("Fix = %+v, %v", ch, err)
+	}
 }

@@ -71,6 +71,12 @@ func (g Git) Stage(ctx context.Context) (bool, error) {
 	return len(out) > 0, err
 }
 
+// Rewritten は、Stage のあとに書き換えられた追跡中のファイルを返す（新しく作られたファイルは含めない）。
+func (g Git) Rewritten(ctx context.Context) ([]string, error) {
+	out, err := g.run(ctx, nil, "diff", "--name-only", "--no-renames", "-z")
+	return strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 }), err
+}
+
 // Restore は作業ツリーを index に戻す（確認コマンドが変えた・作ったファイルを commit に入れない）。
 // ignore されたもの（node_modules など）は、やり直しの確認で使うので残す。
 func (g Git) Restore(ctx context.Context) error {

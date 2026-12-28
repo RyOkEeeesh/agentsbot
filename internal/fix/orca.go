@@ -67,6 +67,7 @@ func claudeCommand(bin, model, effort, prompt string) string {
 
 // Fix は PR の head でワークスペースを作り、エージェントに直させて commit する。push はしない。
 // check があれば commit の前に走らせ、落ちたら出力を渡して maxCheckRetries 回まで直させる。通らなければ Refusal を返す。
+// 確認コマンドが protectedDirs の下を書き換えて落ちたときは、直させずに Refusal を返す。
 func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string, check []string) (Change, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Orca.Timeout)
 	defer cancel()
@@ -159,15 +160,26 @@ func (a *OrcaAgent) Fix(ctx context.Context, pr forge.PullRequest, input string,
 		if err != nil {
 			return Change{}, err
 		}
+		var rewritten []string
+		if !ok {
+			rewritten, err = g.Rewritten(ctx) // Restore で戻す前に見る
+			if err != nil {
+				return Change{}, err
+			}
+		}
 		if err := g.Restore(ctx); err != nil {
 			return Change{}, err
 		}
 		if ok {
 			break
 		}
+		body := strings.TrimSpace(out)
+		fence := runner.FenceFor(body)
+		if bad := Forbidden(rewritten); len(bad) > 0 {
+			// エージェントは触れないので、やり直させても通らない
+			return Change{}, Refusal{Reason: fmt.Sprintf("直したあとの確認（`%s`）が落ち、確認コマンドが次のファイルを書き換えていました。fixbot はこのファイルに触れないので、push しませんでした。人が直してください。\n\n- `%s`\n\n%s\n%s\n%s", CheckFile, strings.Join(bad, "`\n- `"), fence, body, fence)}
+		}
 		if retry == maxCheckRetries {
-			body := strings.TrimSpace(out)
-			fence := runner.FenceFor(body)
 			return Change{}, Refusal{Reason: fmt.Sprintf("直したあとの確認（`%s`）が %d 回直させても通らないので、push しませんでした。\n\n%s\n%s\n%s", CheckFile, maxCheckRetries, fence, body, fence)}
 		}
 		if err := os.WriteFile(filepath.Join(ws.Path, CheckLog), []byte(out), 0o644); err != nil {
