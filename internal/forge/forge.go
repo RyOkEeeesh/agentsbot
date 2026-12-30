@@ -44,6 +44,7 @@ type PullRequest struct {
 	BaseRepo      string   // base のリポジトリ（owner/name）
 	DefaultBranch string   // base のリポジトリの default ブランチ
 	Assignees     []string // 担当者のログイン名
+	Labels        []string // ラベルの名前
 }
 
 // ReviewEvent はレビューの種類。

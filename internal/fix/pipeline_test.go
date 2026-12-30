@@ -775,3 +775,34 @@ func TestFindingsHeadings(t *testing.T) {
 		}
 	}
 }
+
+func TestNoFixLabel(t *testing.T) {
+	label := func(p *forge.PullRequest) { p.Labels = []string{"bug", "no-fix"} }
+	labeled := with(func(p *forge.PullRequest) { p.Assignees = nil; label(p) })
+	for _, tc := range []struct {
+		name, requestedBy       string
+		prs                     []forge.PullRequest
+		agent, pushed, comments int
+	}{
+		{"bot の変更要求では動かない", "reviewer", []forge.PullRequest{labeled}, 0, 0, 0},
+		{"人の変更要求でも動かない", "u", []forge.PullRequest{labeled}, 0, 0, 0},
+		{"途中で付いたら push しない", "reviewer", []forge.PullRequest{notAssigned, labeled}, 1, 0, 1},
+		{"担当者に足されたら直す", "", []forge.PullRequest{with(label)}, 1, 1, 1},
+		{"担当のまま変更要求が来ても直す", "reviewer", []forge.PullRequest{with(label)}, 1, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeForge{prs: tc.prs, reviews: pendingReview}
+			a := &fakeAgent{change: goodChange}
+			p := runEvent(t, f, a, &fakePusher{}, context.Background(), tc.requestedBy)
+			if a.calls != tc.agent || len(p.pushed) != tc.pushed || len(f.comments) != tc.comments {
+				t.Errorf("agent=%d pushed=%v comments=%q", a.calls, p.pushed, f.comments)
+			}
+			if tc.pushed == 0 && len(f.reviewReq) != 0 {
+				t.Errorf("reviewReq=%v", f.reviewReq)
+			}
+			if tc.agent == 1 && tc.pushed == 0 && !strings.Contains(f.comments[0], "`no-fix` ラベル") {
+				t.Errorf("comment = %q", f.comments[0])
+			}
+		})
+	}
+}

@@ -32,6 +32,9 @@ type Forge interface {
 // 人の変更要求は数えない。
 const maxAutoRounds = 3
 
+// noFixLabel が付いた PR は、変更要求では直さない。担当者に fixer を足されたときは直す。
+const noFixLabel = "no-fix"
+
 // autoMark は自動で直したときのコメントの最後に付ける目印。何回目かと、終わったときの head の SHA を残す。
 const autoMark = "<!-- fixbot:auto %d %s -->"
 
@@ -78,6 +81,12 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 		log.Info("skip: fixer is not assigned")
 		return
 	}
+	// 待機中の担当者の追加は後から来た変更要求に置き換わるので、担当なら人に頼まれたものとして直す
+	stoppable := ev.Auto && !isAssigned
+	if stoppable && slices.Contains(pr.Labels, noFixLabel) {
+		log.Info("skip: pull request has " + noFixLabel + " label")
+		return
+	}
 
 	var msg string
 	pushed := false
@@ -98,7 +107,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev webhook.Event) {
 			status.Update(ctx, func(j *status.Job) { j.Trigger.Round, j.Trigger.MaxRounds = n+1, maxAutoRounds })
 		}
 		var commit string
-		msg, commit = p.run(ctx, pr, log)
+		msg, commit = p.run(ctx, pr, stoppable, log)
 		// エージェントの文などで終わるコメントが目印と取り違えられないよう、本物を付ける前に崩す
 		msg = strings.ReplaceAll(msg, "<!-- fixbot:auto", "<!-- fixbot\u200b:auto")
 		pushed = commit != ""
@@ -209,7 +218,8 @@ func (p *Pipeline) autoRounds(ctx context.Context, pr forge.PullRequest) (int, e
 }
 
 // run は修正して push し、PR に書くコメントと push した commit（しなければ空）を返す。
-func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logger) (string, string) {
+// stoppable なら、修正の間に noFixLabel が付いたときに push しない。
+func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, stoppable bool, log *slog.Logger) (string, string) {
 	switch {
 	case pr.State != "open" || pr.Draft:
 		return "PR が open でないか draft なので、直しません。", ""
@@ -264,6 +274,9 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, log *slog.Logg
 	}
 	if latest.State != "open" || latest.Draft {
 		return "修正の間に PR が閉じられたか draft になったので、push しませんでした。", ""
+	}
+	if stoppable && slices.Contains(latest.Labels, noFixLabel) {
+		return "修正の間に `" + noFixLabel + "` ラベルが付いたので、push しませんでした。", ""
 	}
 	status.Update(ctx, func(j *status.Job) { j.Stage = status.StagePush })
 	if err := p.Pusher.Push(ctx, change.GitDir, pr, change.Commit); err != nil {

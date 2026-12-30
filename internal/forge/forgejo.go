@@ -101,6 +101,9 @@ type forgejoPR struct {
 	MergeBase string        `json:"merge_base"`
 	HTMLURL   string        `json:"html_url"`
 	Assignees []forgejoUser `json:"assignees"`
+	Labels    []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
 }
 
 type forgejoRepo struct {
@@ -140,6 +143,9 @@ func (f *Forgejo) GetPullRequest(ctx context.Context, ref PRRef) (PullRequest, e
 	}
 	for _, a := range p.Assignees {
 		pr.Assignees = append(pr.Assignees, a.Login)
+	}
+	for _, l := range p.Labels {
+		pr.Labels = append(pr.Labels, l.Name)
 	}
 	return pr, nil
 }

@@ -23,7 +23,7 @@ func TestGetPullRequestFixFields(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.WriteString(w, `{"number":3,"state":"open","head":{"sha":"h","ref":"feat/x","repo":`+tc.headRepo+`},
 					"base":{"sha":"b","repo":{"full_name":"kaji-dev/r","default_branch":"main"}},
-					"assignees":[{"login":"fixer"},{"login":"u"}]}`)
+					"assignees":[{"login":"fixer"},{"login":"u"}],"labels":[{"name":"bug"},{"name":"no-fix"}]}`)
 			}))
 			defer srv.Close()
 			pr, err := NewForgejo(srv.URL, "t", srv.Client()).GetPullRequest(context.Background(), fixRef)
@@ -31,7 +31,7 @@ func TestGetPullRequestFixFields(t *testing.T) {
 				t.Fatal(err)
 			}
 			if pr.HeadBranch != "feat/x" || pr.HeadRepo != tc.want || pr.BaseRepo != "kaji-dev/r" || pr.DefaultBranch != "main" ||
-				!reflect.DeepEqual(pr.Assignees, []string{"fixer", "u"}) {
+				!reflect.DeepEqual(pr.Assignees, []string{"fixer", "u"}) || !reflect.DeepEqual(pr.Labels, []string{"bug", "no-fix"}) {
 				t.Errorf("unexpected pr: %+v", pr)
 			}
 		})
