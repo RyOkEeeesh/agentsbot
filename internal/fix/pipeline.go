@@ -275,6 +275,7 @@ func (p *Pipeline) run(ctx context.Context, pr forge.PullRequest, stoppable bool
 	if latest.State != "open" || latest.Draft {
 		return "修正の間に PR が閉じられたか draft になったので、push しませんでした。", ""
 	}
+	// ほかの理由で push しないときと同じ扱いにする（bot の分は回数に数え、人には再レビューを依頼する）
 	if stoppable && slices.Contains(latest.Labels, noFixLabel) {
 		return "修正の間に `" + noFixLabel + "` ラベルが付いたので、push しませんでした。", ""
 	}

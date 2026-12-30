@@ -783,12 +783,14 @@ func TestNoFixLabel(t *testing.T) {
 		name, requestedBy       string
 		prs                     []forge.PullRequest
 		agent, pushed, comments int
+		asked                   string // push しなかったときに再レビューを依頼する相手
 	}{
-		{"bot の変更要求では動かない", "reviewer", []forge.PullRequest{labeled}, 0, 0, 0},
-		{"人の変更要求でも動かない", "u", []forge.PullRequest{labeled}, 0, 0, 0},
-		{"途中で付いたら push しない", "reviewer", []forge.PullRequest{notAssigned, labeled}, 1, 0, 1},
-		{"担当者に足されたら直す", "", []forge.PullRequest{with(label)}, 1, 1, 1},
-		{"担当のまま変更要求が来ても直す", "reviewer", []forge.PullRequest{with(label)}, 1, 1, 1},
+		{"bot の変更要求では動かない", "reviewer", []forge.PullRequest{labeled}, 0, 0, 0, ""},
+		{"人の変更要求でも動かない", "u", []forge.PullRequest{labeled}, 0, 0, 0, ""},
+		{"途中で付いたら push しない", "reviewer", []forge.PullRequest{notAssigned, labeled}, 1, 0, 1, ""},
+		{"人の変更要求の途中で付いたら再レビューは依頼する", "u", []forge.PullRequest{notAssigned, labeled}, 1, 0, 1, "u"},
+		{"担当者に足されたら直す", "", []forge.PullRequest{with(label)}, 1, 1, 1, ""},
+		{"担当のまま変更要求が来ても直す", "reviewer", []forge.PullRequest{with(label)}, 1, 1, 1, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeForge{prs: tc.prs, reviews: pendingReview}
@@ -797,10 +799,12 @@ func TestNoFixLabel(t *testing.T) {
 			if a.calls != tc.agent || len(p.pushed) != tc.pushed || len(f.comments) != tc.comments {
 				t.Errorf("agent=%d pushed=%v comments=%q", a.calls, p.pushed, f.comments)
 			}
-			if tc.pushed == 0 && len(f.reviewReq) != 0 {
+			if tc.pushed == 0 && strings.Join(f.reviewReq, ",") != tc.asked {
 				t.Errorf("reviewReq=%v", f.reviewReq)
 			}
-			if tc.agent == 1 && tc.pushed == 0 && !strings.Contains(f.comments[0], "`no-fix` ラベル") {
+			// 途中で止めても、bot の変更要求は回数に数える
+			if tc.agent == 1 && tc.pushed == 0 && (!strings.Contains(f.comments[0], "`no-fix` ラベル") ||
+				autoMarkRe.MatchString(f.comments[0]) != (tc.requestedBy == "reviewer")) {
 				t.Errorf("comment = %q", f.comments[0])
 			}
 		})
